@@ -17,8 +17,8 @@ def sent(monkeypatch):
     calls = []
     answers = {}
 
-    def control(path, method="GET", payload=None, timeout=3.0):
-        calls.append((path, method, payload))
+    def control(path, method="GET", payload=None, timeout=3.0, *, device=None, port=None, unproven_exit=1):
+        calls.append((path, method, payload, device))
         answer = answers.get((path.split("?")[0], method), {})
         # BaseException, not Exception: `api._control` reports a refusal by raising `SystemExit`,
         # which is not an Exception — a double that tested for one would answer normally and let a
@@ -42,7 +42,7 @@ def test_scenario_reload_without_use_sends_no_selection(sent):
 
     result = _run(scenario.scenario_reload)
 
-    assert sent["calls"][0] == ("/__mock__/scenarios/reload", "POST", {})
+    assert sent["calls"][0] == ("/__mock__/scenarios/reload", "POST", {}, None)
     assert "reloaded 3 scenario(s), active: default" in result.output
     assert "run evidence was reset" in result.output, "counts from before the reload belong to nothing"
 

@@ -39,13 +39,16 @@ CORPORATE = "http://proxy.example.com/corp.pac"
 
 
 def _record(**overrides):
+    if "simulator" in overrides:
+        sim = overrides.pop("simulator")
+        overrides["devices"] = (sim,) if sim is not None else ()
     fields = {
         "version": ownership.SESSION_VERSION,
         "owner": Owner(control_port=PORT, profile_fingerprint="abc123", state_root="/tmp/lyrebird-tests/state"),
         "service": ServiceRef(name="Wi-Fi", device="en0"),
         "baseline": Pac("", False),
         "proxy": Ref(pid=4321, create_time=1000.5),
-        "simulator": None,
+        "devices": (),
     }
     return SessionRecord(**{**fields, **overrides})
 
@@ -178,13 +181,42 @@ def test_encode_decode_roundtrips_every_field():
 
 def test_encode_writes_the_documented_keys():
     payload = encode(_record())
-    assert set(payload) == {"version", "owner", "service", "baseline", "proxy", "simulator"}
+    assert set(payload) == {"version", "owner", "service", "baseline", "proxy", "devices", "simulator"}
     assert payload["proxy"] == {"pid": 4321, "createTime": 1000.5}
+    assert payload["devices"] == []
     assert payload["owner"] == {
         "controlPort": PORT,
         "profileFingerprint": "abc123",
         "stateRoot": "/tmp/lyrebird-tests/state",
     }
+
+
+def test_encode_decode_roundtrips_multiple_devices():
+    sim_a = Simulator(udid="PHONE-1", name="iPhone 17 Pro")
+    sim_b = Simulator(udid="PHONE-2", name="iPhone 17")
+    record = _record(devices=(sim_a, sim_b))
+    encoded = encode(record)
+    assert encoded["simulator"] is None
+    assert decode(encoded) == record
+
+
+def test_decode_accepts_v1_single_simulator_records():
+    v1 = {
+        "version": 1,
+        "owner": {"controlPort": PORT, "profileFingerprint": "abc123", "stateRoot": "/tmp/lyrebird-tests/state"},
+        "service": {"name": "Wi-Fi", "device": "en0"},
+        "baseline": {"url": "", "enabled": False},
+        "proxy": {"pid": 4321, "createTime": 1000.5},
+        "simulator": {"udid": "PHONE-1", "name": "iPhone 17 Pro"},
+    }
+    decoded = decode(v1)
+    assert decoded.devices == (Simulator(udid="PHONE-1", name="iPhone 17 Pro"),)
+    assert decoded.simulator == Simulator(udid="PHONE-1", name="iPhone 17 Pro")
+
+
+def test_decode_rejects_duplicate_device_udids():
+    sim_a = {"udid": "PHONE-1", "name": "iPhone 17 Pro"}
+    assert "duplicate" in _reject(_payload(devices=[sim_a, sim_a]))
 
 
 def _payload(**overrides):
@@ -239,7 +271,7 @@ def test_decode_rejects_an_enabled_empty_baseline():
 
 
 def test_decode_rejects_a_version_it_does_not_know():
-    assert "version" in _reject(_payload(version=2))
+    assert "version" in _reject(_payload(version=99))
 
 
 @pytest.mark.parametrize("payload", [[], "record", 7, None])
@@ -252,3 +284,24 @@ def test_the_record_type_checks_its_own_baseline():
     invariant has to hold there too."""
     with pytest.raises(DecodeError):
         _record(baseline=Pac(OURS, True))
+
+
+def test_mutating_a_decoded_v1_record_upgrades_it_to_v2_without_losing_devices():
+    """Mutating a legacy v1 record into a multi-device record must promote `version` to v2 so
+    encoding and decoding preserves every device."""
+    v1 = {
+        "version": 1,
+        "owner": {"controlPort": PORT, "profileFingerprint": "abc123", "stateRoot": "/tmp/lyrebird-tests/state"},
+        "service": {"name": "Wi-Fi", "device": "en0"},
+        "baseline": {"url": "", "enabled": False},
+        "proxy": {"pid": 4321, "createTime": 1000.5},
+        "simulator": {"udid": "PHONE-1", "name": "iPhone 17 Pro"},
+    }
+    sim_b = Simulator(udid="PHONE-2", name="iPhone 17")
+    upgraded = decode(v1).with_device(sim_b)
+    assert upgraded.version == ownership.SESSION_VERSION
+    assert decode(encode(upgraded)) == upgraded
+    assert len(decode(encode(upgraded)).devices) == 2
+
+    with pytest.raises(DecodeError):
+        _record(version=1, devices=(Simulator("PHONE-1", "A"), sim_b))

@@ -18,6 +18,7 @@ import json
 import re
 import secrets
 from collections import deque
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -38,6 +39,32 @@ class ReloadRefused(RuntimeError):
     def __init__(self, problems: list[str]) -> None:
         super().__init__("; ".join(problems))
         self.problems = problems
+
+
+class UnknownDevice(LookupError):
+    """The named simulator UDID is not attached to this proxy."""
+
+
+class DeviceRequired(RuntimeError):
+    """An unscoped device operation was attempted with zero or multiple simulators attached."""
+
+
+class DeviceAlreadyAttached(RuntimeError):
+    """That simulator UDID is already attached to this proxy."""
+
+
+class UnknownScenario(LookupError):
+    """The named scenario is not loaded in this profile."""
+
+
+@dataclass
+class DeviceState:
+    """Per-simulator runtime state: which scenario it runs, and its own cursors/answer counters."""
+
+    udid: str
+    name: str
+    active_name: str = "default"
+    runtime: dict[str, dict] = field(default_factory=dict)
 
 
 def safe_component(name: object, kind: str = "name") -> str:
@@ -351,13 +378,9 @@ def _empty_scenario(name: str) -> dict:
 # MARK: - Rule runtime
 #
 # Per-rule state that must never reach a profile: sequence cursors, and the count of requests each
-# rule has answered. It hangs off the scenario under a leading underscore, which `normalise_scenario`
-# strips on the way in — so it is scoped to its scenario without a second key, all from machinery
-# that was already here for `_problems`.
-
-
-def _runtime(scenario: dict) -> dict:
-    return scenario.setdefault("_ruleRuntime", {})
+# rule has answered. Held per attached simulator inside `DeviceState.runtime` rather than on the
+# scenario dict itself, so two simulators running the same scenario keep independent cursors,
+# answer counts and run ids.
 
 
 def _new_run_id(previous: str | None = None) -> str:
@@ -396,13 +419,12 @@ def _new_slot(previous: str | None = None) -> dict:
     return {"cursor": 0, "runId": _new_run_id(previous), "overrunSeen": False, "serves": {}, "answers": 0}
 
 
-def _rule_runtime(scenario: dict, override_id: str) -> dict:
-    """This rule's slot, created on first use."""
-    runtime = _runtime(scenario)
-    entry = runtime.get(override_id)
+def _rule_runtime(device_state: DeviceState, override_id: str) -> dict:
+    """This rule's slot on `device_state`, created on first use."""
+    entry = device_state.runtime.get(override_id)
     if entry is None:
         entry = _new_slot()
-        runtime[override_id] = entry
+        device_state.runtime[override_id] = entry
     return entry
 
 
@@ -412,14 +434,15 @@ def credit(slot: dict) -> None:
     A free function taking the slot, not a `Store` method taking an id, because the two answer paths
     learn the truth at different moments. A `replace` answers inside the request hook and can credit
     at once; a `patch` is only an answer once it has merged into a real upstream response, one hook
-    and a network round trip later — and by then the scenario may have been switched or the rule
-    replaced.
+    and a network round trip later — and by then the scenario may have been switched, the device
+    detached or the rule replaced.
 
-    Holding the slot rather than the id is what makes that safe. `_activate` clears the runtime
-    container, `reload_scenarios` builds scenarios that carry none, and `reset_runtime` replaces the
-    entry, so a slot captured before any of those is orphaned: crediting it mutates a dict nothing
-    can reach. A patch that lands after a scenario switch therefore credits nobody, instead of
-    crediting whatever rule in the new scenario happens to share its id.
+    Holding the slot rather than the id is what makes that safe. `_activate` clears the device's
+    runtime container, `reload_scenarios` clears every device's runtime, `detach_device` drops the
+    device, and `reset_runtime` replaces the entry, so a slot captured before any of those is
+    orphaned: crediting it mutates a dict nothing can reach. A patch that lands after a scenario
+    switch therefore credits nobody, instead of crediting whatever rule in the new scenario happens
+    to share its id.
     """
     slot["answers"] += 1  # `_new_slot` is the only maker of a slot, and it always seeds this
 
@@ -427,7 +450,7 @@ def credit(slot: dict) -> None:
 class Store:
     def __init__(self) -> None:
         self.scenarios: dict[str, dict] = {}
-        self.active_name: str = "default"
+        self.devices: dict[str, DeviceState] = {}
         self.recent: deque[dict] = deque(maxlen=config.RECENT_CAP)
         # Numbers the entries in `recent`, so each one has a name a client can hold on to. Not
         # persisted and deliberately not unique across runs: the list itself lives and dies with the
@@ -531,53 +554,123 @@ class Store:
         if scenario is not None:
             self.scenarios_not_whole.setdefault(scenario, []).append(message)
 
-    def _activate(self, name: str) -> None:
-        """The one place `active_name` changes.
+    # MARK: - Attached devices
 
-        Switching scenarios clears the destination's cursors, so a scenario always begins at its
-        first step. This is a helper rather than a line repeated at each call site because there are
-        four of them — startup, the self-heal in `active_scenario`, `set_active` and
-        `reload_scenarios` — and the last is easy to miss: a reload reselects its target without
-        going anywhere near `set_active`.
+    @staticmethod
+    def _validate_udid(udid: object) -> str:
+        if not isinstance(udid, str) or not udid or udid.strip() != udid or len(udid) > 128:
+            raise ValueError("simulator udid must be a non-empty string without surrounding whitespace")
+        if any(ord(ch) < 32 or ch in "/\\" for ch in udid):
+            raise ValueError(f"invalid simulator udid {udid!r}")
+        return udid
+
+    def attach_device(self, udid: str, name: str, scenario: str = "default") -> DeviceState:
+        """Attach a simulator to this proxy with its own active scenario and runtime state."""
+        clean_udid = self._validate_udid(udid)
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("simulator name must be a non-empty string")
+        scenario_parts(scenario)
+        if clean_udid in self.devices:
+            raise DeviceAlreadyAttached(f"simulator '{clean_udid}' is already attached")
+        if scenario not in self.scenarios:
+            raise UnknownScenario(f"no scenario named '{scenario}' in this profile")
+        state = DeviceState(udid=clean_udid, name=name.strip(), active_name=scenario)
+        self.devices[clean_udid] = state
+        return state
+
+    def detach_device(self, udid: str) -> DeviceState:
+        """Detach a simulator, dropping its runtime state without touching other devices."""
+        state = self.devices.pop(udid, None)
+        if state is None:
+            raise UnknownDevice(self._unknown_device_detail(udid))
+        return state
+
+    def _attached_listing(self) -> str:
+        if not self.devices:
+            return "none"
+        return ", ".join(f"{d.name} ({d.udid})" for d in self.devices.values())
+
+    def _unknown_device_detail(self, udid: str) -> str:
+        return f"simulator '{udid}' is not attached to this proxy (attached: {self._attached_listing()})"
+
+    def resolve_device(self, device: str | None = None) -> DeviceState:
+        """The attached simulator this operation targets.
+
+        An explicit `device` must match an attached UDID — never falling back to another device.
+        When `device` is omitted, a single attached simulator is unambiguous; zero or several
+        refuse so an unscoped call never guesses which device to mutate or read.
         """
-        self.active_name = name
-        scenario = self.scenarios.get(name)
-        if scenario is not None:
-            _runtime(scenario).clear()
+        if device is not None:
+            state = self.devices.get(device)
+            if state is None:
+                raise UnknownDevice(self._unknown_device_detail(device))
+            return state
+        if len(self.devices) == 1:
+            return next(iter(self.devices.values()))
+        if not self.devices:
+            raise DeviceRequired("no simulator is attached to this proxy — run `lyrebird up`")
+        raise DeviceRequired(
+            f"{len(self.devices)} simulators are attached ({self._attached_listing()}); pass --simulator <udid>"
+        )
+
+    @property
+    def active_name(self) -> str | None:
+        """The active scenario name when exactly one device is attached, or None otherwise."""
+        if len(self.devices) == 1:
+            return next(iter(self.devices.values())).active_name
+        return None
+
+    def _activate(self, device_state: DeviceState, name: str) -> None:
+        """The one place a device's `active_name` changes.
+
+        Switching scenarios replaces the device's runtime map, so a scenario always begins at its
+        first step and any patch slot captured before the switch is orphaned — see `credit`.
+        """
+        device_state.active_name = name
+        device_state.runtime = {}
 
     # MARK: - Active scenario / overrides
 
-    def active_scenario(self) -> dict:
-        if self.active_name not in self.scenarios:
+    def active_scenario(self, device: str | None = None) -> dict:
+        state = self.resolve_device(device)
+        if state.active_name not in self.scenarios:
             self.scenarios.setdefault("default", _empty_scenario("default"))
-            self._activate("default")
-        return self.scenarios[self.active_name]
+            self._activate(state, "default")
+        return self.scenarios[state.active_name]
 
-    def active_overrides(self) -> list[dict]:
-        return self.active_scenario().setdefault("overrides", [])
+    def active_overrides(self, device: str | None = None) -> list[dict]:
+        return self.active_scenario(device).setdefault("overrides", [])
 
-    def file_body(self, rule_id: str) -> bytes:
-        """The bytes a `bodyFile` rule in the active scenario answers with, read when it loaded."""
-        return self.active_scenario()["_files"][rule_id]
+    def file_body(self, rule_id: str, device: str | None = None) -> bytes:
+        """The bytes a `bodyFile` rule in the device's active scenario answers with, read when it loaded."""
+        return self.active_scenario(device)["_files"][rule_id]
 
-    def find_override(self, method: str, pathname: str, query: dict[str, str], body_text: str) -> dict | None:
-        return rules.find_override(self.active_overrides(), method, pathname, query, body_text)
+    def find_override(
+        self,
+        method: str,
+        pathname: str,
+        query: dict[str, str],
+        body_text: str,
+        *,
+        device: str | None = None,
+    ) -> dict | None:
+        return rules.find_override(self.active_overrides(device), method, pathname, query, body_text)
 
     # MARK: - Sequences
 
-    def sequenced_overrides(self) -> list[dict]:
-        """Active sequenced rules in the active scenario.
+    def sequenced_overrides(self, device: str | None = None) -> list[dict]:
+        """Active sequenced rules in the device's active scenario.
 
         Excludes `active: false`, matching what `find_override` already does — a disabled rule that
         still advanced on the wire would be a rule doing something while switched off.
         """
         return [
             override
-            for override in self.active_overrides()
+            for override in self.active_overrides(device)
             if rules.is_active(override) and rules.sequence_steps(override) is not None
         ]
 
-    def resolve_override(self, override: dict) -> tuple[str, dict | None, dict | None]:
+    def resolve_override(self, override: dict, *, device: str | None = None) -> tuple[str, dict | None, dict | None]:
         """What a matched rule should do for this request. Reads the cursor; never moves it.
 
         Returns (action, effective override or None, progress or None). Progress is None for an
@@ -588,7 +681,8 @@ class Store:
         if steps is None:
             return rules.APPLY, dict(override), None
 
-        entry = _rule_runtime(self.active_scenario(), override["id"])
+        state = self.resolve_device(device)
+        entry = _rule_runtime(state, override["id"])
         cursor, count = entry["cursor"], len(steps)
         action, view = rules.resolve_step(override, cursor)
         if cursor >= count:
@@ -609,12 +703,12 @@ class Store:
         }
         return action, view, progress
 
-    def answer_slot(self, override_id: str) -> dict:
+    def answer_slot(self, override_id: str, *, device: str | None = None) -> dict:
         """The runtime entry to credit when this rule answers. See `credit`."""
-        return _rule_runtime(self.active_scenario(), override_id)
+        return _rule_runtime(self.resolve_device(device), override_id)
 
-    def answer_states(self) -> list[dict]:
-        """How many requests each rule in the active scenario has answered, and in which run.
+    def answer_states(self, device: str | None = None) -> list[dict]:
+        """How many requests each rule in the device's active scenario has answered, and in which run.
 
         `runId` is the same token `reset` hands back and `sequence_states` reports, so a caller can
         demand that the count belong to the boundary it drew rather than to whatever run happens to
@@ -625,14 +719,14 @@ class Store:
         dropped by a scenario switch or a replacement. That is a different fact from a count of zero
         ("this run happened and the rule answered nothing") and must not be read as one.
         """
-        scenario = self.active_scenario()
-        runtime = _runtime(scenario)
+        state = self.resolve_device(device)
+        overrides = self.active_overrides(state.udid)
         states = []
-        for override in self.active_overrides():
+        for override in overrides:
             # Read, never create: asking how many answers a rule has must not mint runtime state
             # for a rule that has never been near a request. One lookup feeds both fields, so a
             # count can never be reported under a run id it was not counted in.
-            entry = runtime.get(override["id"]) or {}
+            entry = state.runtime.get(override["id"]) or {}
             states.append(
                 {
                     "id": override["id"],
@@ -643,7 +737,7 @@ class Store:
             )
         return states
 
-    def bump_selected(self, override: dict) -> None:
+    def bump_selected(self, override: dict, *, device: str | None = None) -> None:
         """Advance a rule whose trigger is `self`: it answered, so it moves.
 
         A rule with an explicit `advanceOn` is untouched here — it moves only when its own matcher
@@ -652,32 +746,40 @@ class Store:
         steps = rules.sequence_steps(override)
         if steps is None or rules.advance_matcher(override) is not None:
             return
-        entry = _rule_runtime(self.active_scenario(), override["id"])
+        entry = _rule_runtime(self.resolve_device(device), override["id"])
         entry["cursor"] = rules.bumped(entry["cursor"], len(steps))
 
-    def advance_matching(self, method: str, pathname: str, query: dict[str, str], body_text: str) -> list[str]:
+    def advance_matching(
+        self,
+        method: str,
+        pathname: str,
+        query: dict[str, str],
+        body_text: str,
+        *,
+        device: str | None = None,
+    ) -> list[str]:
         """Advance every rule whose explicit `advanceOn` fits this request; return the ids moved."""
-        scenario = self.active_scenario()
+        state = self.resolve_device(device)
         advanced = []
-        for override in self.sequenced_overrides():
+        for override in self.sequenced_overrides(state.udid):
             matcher = rules.advance_matcher(override)
             if matcher is None:
                 continue
             if not rules.matches_matcher(matcher, method, pathname, query, body_text):
                 continue
             steps = rules.sequence_steps(override) or []
-            entry = _rule_runtime(scenario, override["id"])
+            entry = _rule_runtime(state, override["id"])
             entry["cursor"] = rules.bumped(entry["cursor"], len(steps))
             advanced.append(override["id"])
         return advanced
 
-    def sequence_states(self) -> list[dict]:
+    def sequence_states(self, device: str | None = None) -> list[dict]:
         """Live state: what the next request would do, not what previous ones did."""
-        scenario = self.active_scenario()
+        state = self.resolve_device(device)
         states = []
-        for override in self.sequenced_overrides():
+        for override in self.sequenced_overrides(state.udid):
             count = len(rules.sequence_steps(override) or [])
-            entry = _rule_runtime(scenario, override["id"])
+            entry = _rule_runtime(state, override["id"])
             cursor = entry["cursor"]
             states.append(
                 {
@@ -695,9 +797,9 @@ class Store:
             )
         return states
 
-    def runtime_states(self) -> tuple[list[dict], list[dict]]:
-        """Both views of the active scenario's runtime — `(sequences, answers)` — in the one order
-        that is right.
+    def runtime_states(self, device: str | None = None) -> tuple[list[dict], list[dict]]:
+        """Both views of a device's active scenario runtime — `(sequences, answers)` — in the one
+        order that is right.
 
         Reading the sequences mints a sequenced rule's slot, so its run id exists before its first
         request and `sequence wait` has a token to hold; reading the answers only looks. Taken
@@ -706,12 +808,28 @@ class Store:
         lived in a comment at each call site. Here it lives once — see
         test_runtime_states_gives_a_fresh_sequenced_rule_one_run_id.
         """
-        sequences = self.sequence_states()
-        return sequences, self.answer_states()
+        state = self.resolve_device(device)
+        sequences = self.sequence_states(state.udid)
+        return sequences, self.answer_states(state.udid)
 
-    def reset_runtime(self, override_id: str | None = None) -> dict | None:
-        """Start a fresh run: rewind sequence cursors and clear answer counts. None if `override_id`
-        names no rule in the active scenario.
+    def device_summaries(self) -> dict[str, dict]:
+        """Live state per attached simulator, keyed by UDID."""
+        summaries: dict[str, dict] = {}
+        for udid, state in self.devices.items():
+            sequences, answers = self.runtime_states(udid)
+            summaries[udid] = {
+                "udid": state.udid,
+                "name": state.name,
+                "activeScenario": state.active_name,
+                "overrideCount": len(self.active_overrides(udid)),
+                "sequences": sequences,
+                "answers": answers,
+            }
+        return summaries
+
+    def reset_runtime(self, override_id: str | None = None, *, device: str | None = None) -> dict | None:
+        """Start a fresh run on one device: rewind sequence cursors and clear answer counts. None
+        if `override_id` names no rule in that device's active scenario.
 
         None rather than an empty result: "I reset nothing" and "there is no such rule" are
         different answers, and a caller that cannot tell them apart will believe a typo worked.
@@ -720,8 +838,8 @@ class Store:
         Refusing to reset a plain rule would leave the one boundary a test can draw — reset, trigger,
         assert — unavailable to exactly the rules that need it most.
         """
-        scenario = self.active_scenario()
-        known = {override["id"] for override in self.active_overrides()}
+        state = self.resolve_device(device)
+        known = {override["id"] for override in self.active_overrides(state.udid)}
         if override_id is not None:
             if override_id not in known:
                 return None
@@ -729,19 +847,22 @@ class Store:
         else:
             targets = sorted(known)
 
-        runtime = _runtime(scenario)
         reset = {}
         for target in targets:
-            previous = (runtime.get(target) or {}).get("runId")
-            runtime[target] = _new_slot(previous)  # replaced, not cleared: a slot captured before
-            reset[target] = runtime[target]["runId"]  # the reset credits nobody — see `credit`
-        return {"scenario": self.active_name, "reset": reset}
+            previous = (state.runtime.get(target) or {}).get("runId")
+            state.runtime[target] = _new_slot(previous)  # replaced, not cleared: a slot captured before
+            reset[target] = state.runtime[target]["runId"]  # the reset credits nobody — see `credit`
+        return {"scenario": state.active_name, "simulator": state.udid, "reset": reset}
 
     # MARK: - Scenarios
 
-    def list_scenarios(self) -> dict:
+    def list_scenarios(self, device: str | None = None) -> dict:
+        if device is not None:
+            active: str | None = self.resolve_device(device).active_name
+        else:
+            active = self.active_name
         return {
-            "active": self.active_name,
+            "active": active,
             "scenarios": [
                 {
                     "name": scenario["name"],
@@ -756,17 +877,18 @@ class Store:
             ],
         }
 
-    def set_active(self, name: str) -> bool:
+    def set_active(self, name: str, *, device: str | None = None) -> bool:
         # Validated before the membership test, so a name that could never be one is a refusal the
         # caller can act on rather than "not found" — see
         # test_activating_an_unsafe_qualified_name_is_a_400.
         scenario_parts(name)
+        state = self.resolve_device(device)
         if name not in self.scenarios:
             return False
-        self._activate(name)
+        self._activate(state, name)
         return True
 
-    def reload_scenarios(self, use: str | None = None) -> dict:
+    def reload_scenarios(self, use: str | None = None, *, device: str | None = None) -> dict:
         """Re-read every scenario file, all or nothing.
 
         The engine serves a snapshot, so a file added or moved by hand is invisible until this runs.
@@ -775,25 +897,36 @@ class Store:
         worked. Startup stays lenient by contrast — it has no earlier state to keep, and refusing
         there would mean a profile with one bad file could not be served at all.
 
-        Prior run evidence does not survive: the new scenarios carry no runtime slots, so
-        `answer_states` reports `runId: None` and a slot captured before the reload credits nobody.
+        Prior run evidence does not survive for any attached device: every device's runtime is
+        cleared on reload, so `answer_states` reports `runId: None` and a slot captured before the
+        reload credits nobody.
         """
         scenarios, problems, on_disk, stamps = self._read_snapshot()
         if problems:
             raise ReloadRefused([problem for _owner, problem in problems])
 
-        target = self.active_name if use is None else "/".join(p for p in scenario_parts(use) if p)
+        normalized_use = None if use is None else "/".join(p for p in scenario_parts(use) if p)
+        target_device: DeviceState | None = None
+        if normalized_use is not None or device is not None:
+            target_device = self.resolve_device(device)
+
+        targets = {udid: state.active_name for udid, state in self.devices.items()}
+        if target_device is not None and normalized_use is not None:
+            targets[target_device.udid] = normalized_use
+
         # Checked against what is on disk *before* the virtual `default` is put back, so a
         # `default.json` that was there and is now gone is a refusal rather than a silent fallback
         # to an empty scenario. A `default` that was never on disk is the ordinary case — the
         # bundled examples ship no `default.json` — and stays reloadable.
-        if target not in on_disk and not (target == "default" and "default" not in self._disk_names):
-            raise ReloadRefused(
-                [
-                    f"scenario {target!r} is not in this profile any more — "
-                    f"`lyrebird scenario reload --use NAME` selects the replacement"
-                ]
-            )
+        for udid, target in targets.items():
+            if target not in on_disk and not (target == "default" and "default" not in self._disk_names):
+                who = f" (active on {self.devices[udid].name})" if len(self.devices) > 1 else ""
+                raise ReloadRefused(
+                    [
+                        f"scenario {target!r}{who} is not in this profile any more — "
+                        f"`lyrebird scenario reload --use NAME` selects the replacement"
+                    ]
+                )
         if "default" not in scenarios:
             scenarios["default"] = _empty_scenario("default")
 
@@ -804,11 +937,13 @@ class Store:
         self._stamps = stamps
         self.load_problems = []
         self.scenarios_not_whole = {}
-        self._activate(target)
+        for udid, target in targets.items():
+            self._activate(self.devices[udid], target)
+        active = target_device.active_name if target_device is not None else self.active_name
         return {
-            "active": self.active_name,
+            "active": active,
             "reloaded": len(self.scenarios),
-            "scenarios": self.list_scenarios()["scenarios"],
+            "scenarios": self.list_scenarios(device)["scenarios"],
         }
 
     # MARK: - Recent
@@ -829,8 +964,16 @@ class Store:
         self._recent_seq += 1
         self.recent.appendleft({"time": _now_iso(), **entry, "id": f"evt-{self._recent_seq}"})
 
-    def clear_recent(self) -> None:
-        self.recent.clear()
+    def clear_recent(self, device: str | None = None) -> None:
+        if device is None:
+            self.recent.clear()
+            return
+        state = self.resolve_device(device)
+        kept = [entry for entry in self.recent if entry.get("simulator") != state.udid]
+        self.recent = deque(kept, maxlen=config.RECENT_CAP)
 
-    def recent_list(self) -> list[dict]:
-        return list(self.recent)
+    def recent_list(self, device: str | None = None) -> list[dict]:
+        if device is None:
+            return list(self.recent)
+        state = self.resolve_device(device)
+        return [entry for entry in self.recent if entry.get("simulator") == state.udid]

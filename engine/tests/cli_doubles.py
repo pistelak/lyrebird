@@ -56,6 +56,9 @@ class FakeProc:
         on_kill=None,
         gone=False,
         dies=False,
+        ppid=1,
+        name=None,
+        connections=(),
     ):
         self.create_time = create_time
         self.cmdline = list(cmdline)
@@ -68,13 +71,29 @@ class FakeProc:
         # A process that dies when it is asked to, which is what an ordinary child does. Off by
         # default so an adapter test can say "SIGTERM was ignored" by saying nothing.
         self.dies = dies
+        self.ppid = ppid
+        self.name = name if name is not None else (self.cmdline[0].rsplit("/", 1)[-1] if self.cmdline else "")
+        self.connections = list(connections)
+
+
+class _FakeAddr:
+    def __init__(self, ip, port):
+        self.ip = ip
+        self.port = port
+
+
+class _FakeConn:
+    def __init__(self, laddr, raddr):
+        self.laddr = _FakeAddr(*laddr) if laddr else ()
+        self.raddr = _FakeAddr(*raddr) if raddr else ()
 
 
 class _FakeProcess:
-    def __init__(self, table, pid, spec):
+    def __init__(self, table, pid, spec, info=None):
         self.table = table
         self.pid = pid
         self.spec = spec
+        self.info = info or {}
 
     def _check(self, call):
         error = self.spec.errors.get(call)
@@ -96,6 +115,10 @@ class _FakeProcess:
         if self.spec.status == psutil.STATUS_ZOMBIE:
             raise psutil.ZombieProcess(self.pid)  # as macOS answers for a zombie
         return list(self.spec.cmdline)
+
+    def net_connections(self, kind="inet"):
+        self._check("net_connections")
+        return [_FakeConn(laddr, raddr) for laddr, raddr in self.spec.connections]
 
     def terminate(self):
         self._check("terminate")
@@ -167,6 +190,22 @@ class FakePsutil:
         if construct is not None:
             raise construct
         return _FakeProcess(self, pid, spec)
+
+    def process_iter(self, attrs=None):
+        requested = set(attrs or ())
+        out = []
+        for pid, spec in list(self.processes.items()):
+            if spec.gone:
+                continue
+            info = {}
+            if "pid" in requested:
+                info["pid"] = pid
+            if "ppid" in requested:
+                info["ppid"] = spec.ppid
+            if "name" in requested:
+                info["name"] = spec.name
+            out.append(_FakeProcess(self, pid, spec, info=info))
+        return out
 
     # MARK: - what the CLI tests put in it
 
@@ -453,13 +492,34 @@ class FakeHealth:
         self.sequence = None if sequence is None else list(sequence)
         self.payload = payload if callable(payload) else dict(payload or {})
         self.asked = []
+        self.attached = {}
 
     def install(self, monkeypatch):
         monkeypatch.setattr(api, "_open", self._open)
         return self
 
     def _open(self, request, timeout=1.5):
-        asked = urllib.parse.urlsplit(request.full_url).port or config.CONTROL_PORT
+        parsed = urllib.parse.urlsplit(request.full_url)
+        asked = parsed.port or config.CONTROL_PORT
+        method = request.get_method()
+        if parsed.path == "/__mock__/devices" and method == "POST":
+            body = json.loads((request.data or b"{}").decode())
+            udid = body.get("udid", "")
+            name = body.get("name", "")
+            scen = body.get("scenario", "default")
+            self.attached[udid] = {
+                "udid": udid,
+                "name": name,
+                "activeScenario": scen,
+                "overrideCount": 0,
+                "sequences": [],
+                "answers": [],
+            }
+            return _Response({"udid": udid, "name": name, "activeScenario": scen})
+        if parsed.path.startswith("/__mock__/devices/") and method == "DELETE":
+            udid = parsed.path.rsplit("/", 1)[-1]
+            self.attached.pop(udid, None)
+            return _Response({"detached": udid, "remaining": list(self.attached)})
         self.asked.append(asked)
         answer = self._answer(asked)
         if isinstance(answer, _Silent):
@@ -475,7 +535,9 @@ class FakeHealth:
         if self.table is None:
             return SILENT
         pid = self.table.marked_pid(asked)
-        extra = self.payload() if callable(self.payload) else self.payload
+        extra = dict(self.payload() if callable(self.payload) else self.payload)
+        if self.attached and isinstance(extra.get("devices"), dict):
+            extra["devices"] = {**extra["devices"], **self.attached}
         return SILENT if pid is None else answering(pid, **extra)
 
 
@@ -529,14 +591,16 @@ def owner(port=None, fingerprint=None, state_root=None):
     )
 
 
-def record(proxy, *, baseline=None, service=WIFI, owned_by=None, simulator=None):
+def record(proxy, *, baseline=None, service=WIFI, owned_by=None, simulator=None, devices=None):
+    if devices is None:
+        devices = (simulator,) if simulator is not None else ()
     return ownership.SessionRecord(
         version=ownership.SESSION_VERSION,
         owner=owned_by or owner(),
         service=service,
         baseline=Pac("", False) if baseline is None else baseline,
         proxy=proxy,
-        simulator=simulator,
+        devices=tuple(devices),
     )
 
 
@@ -738,15 +802,30 @@ def _fake_proxy(
         "devices": [],
     }
 
-    def control(path, method="GET", payload=None, timeout=3.0):
+    def control(path, method="GET", payload=None, timeout=3.0, *, device=None, port=None, unproven_exit=1):
+        if (path, method) == ("/__mock__/devices", "POST"):
+            target = (payload or {}).get("scenario") or "default"
+            state["events"].append(("activate", target))
+            if unreachable:  # what `_control` prints when the proxy stops answering mid-`up`
+                click.echo("✗ proxy not reachable — is it running? (`lyrebird up`)")
+                raise SystemExit(unproven_exit)
+            if target not in state["scenarios"]:  # the API's 404, with the detail it sends
+                click.echo(f"✗ no scenario named '{target}' in this profile")
+                raise SystemExit(unproven_exit)
+            state["active"] = target
+            return {
+                "udid": (payload or {}).get("udid", ""),
+                "name": (payload or {}).get("name", ""),
+                "activeScenario": state["active"],
+            }
         assert (path, method) == ("/__mock__/scenarios/active", "PUT"), (path, method)
         state["events"].append(("activate", payload["name"]))
         if unreachable:  # what `_control` prints when the proxy stops answering mid-`up`
             click.echo("✗ proxy not reachable — is it running? (`lyrebird up`)")
-            raise SystemExit(1)
+            raise SystemExit(unproven_exit)
         if payload["name"] not in state["scenarios"]:  # the API's 404, with the detail it sends
             click.echo(f"✗ no scenario named '{payload['name']}' in this profile")
-            raise SystemExit(1)
+            raise SystemExit(unproven_exit)
         state["active"] = payload["name"]
         return {"active": state["active"]}
 

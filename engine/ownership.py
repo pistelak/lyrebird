@@ -14,12 +14,14 @@ every command that reads a PAC.
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import re
+from collections.abc import Collection
 from dataclasses import dataclass
 from enum import Enum
 
-SESSION_VERSION = 1
+SESSION_VERSION = 2
 
 MAX_PORT = 65535
 
@@ -101,20 +103,54 @@ def _check_baseline(baseline: Pac) -> None:
         raise DecodeError("a baseline with no URL may not be enabled")
 
 
+def _check_devices(devices: tuple[Simulator, ...]) -> None:
+    seen: set[str] = set()
+    for device in devices:
+        if not device.udid:
+            raise DecodeError("devices: simulator udid must not be empty")
+        if device.udid in seen:
+            raise DecodeError(f"devices: duplicate simulator udid {device.udid!r}")
+        seen.add(device.udid)
+
+
 @dataclass(frozen=True, slots=True)
 class SessionRecord:
     """The one record: who owns the session, which service holds its PAC, what was there before,
-    the proxy it may signal, and the simulator whose keychain holds the CA."""
+    the proxy it may signal, and the attached simulators whose keychains hold the CA."""
 
     version: int
     owner: Owner
     service: ServiceRef
     baseline: Pac
     proxy: Ref
-    simulator: Simulator | None
+    devices: tuple[Simulator, ...] = ()
 
     def __post_init__(self) -> None:
         _check_baseline(self.baseline)
+        _check_devices(self.devices)
+        if self.version == 1 and len(self.devices) > 1:
+            raise DecodeError("version 1 records can hold at most one simulator")
+
+    @property
+    def simulator(self) -> Simulator | None:
+        """The sole attached simulator when exactly one is attached, else None."""
+        return self.devices[0] if len(self.devices) == 1 else None
+
+    def has_device(self, udid: str) -> bool:
+        return any(device.udid == udid for device in self.devices)
+
+    def with_device(self, device: Simulator) -> SessionRecord:
+        if self.has_device(device.udid):
+            return self
+        # Always promote to the current schema version: writing 2+ devices under version 1 would
+        # emit `simulator: null` and lose every device on the next v1 decode.
+        return dataclasses.replace(self, version=SESSION_VERSION, devices=(*self.devices, device))
+
+    def without_devices(self, udids: Collection[str]) -> SessionRecord:
+        drop = set(udids)
+        return dataclasses.replace(
+            self, version=SESSION_VERSION, devices=tuple(d for d in self.devices if d.udid not in drop)
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,6 +173,7 @@ Journal = Absent | Unreadable | SessionRecord
 
 
 def encode(record: SessionRecord) -> dict[str, object]:
+    sole = record.simulator
     return {
         "version": record.version,
         "owner": {
@@ -147,9 +184,8 @@ def encode(record: SessionRecord) -> dict[str, object]:
         "service": {"name": record.service.name, "device": record.service.device},
         "baseline": {"url": record.baseline.url, "enabled": record.baseline.enabled},
         "proxy": {"pid": record.proxy.pid, "createTime": record.proxy.create_time},
-        "simulator": (
-            None if record.simulator is None else {"udid": record.simulator.udid, "name": record.simulator.name}
-        ),
+        "devices": [{"udid": d.udid, "name": d.name} for d in record.devices],
+        "simulator": None if sole is None else {"udid": sole.udid, "name": sole.name},
     }
 
 
@@ -227,12 +263,26 @@ def _decode_service(value: object) -> ServiceRef:
     return ServiceRef(name=_string(data["name"], "service.name"), device=_string(data["device"], "service.device"))
 
 
-def _decode_simulator(value: object) -> Simulator | None:
+def _decode_simulator(value: object, where: str = "simulator") -> Simulator | None:
     if value is None:
         return None
-    data = _object(value, "simulator")
-    _exact(data, ("udid", "name"), "simulator")
-    return Simulator(udid=_string(data["udid"], "simulator.udid"), name=_string(data["name"], "simulator.name"))
+    data = _object(value, where)
+    _exact(data, ("udid", "name"), where)
+    return Simulator(udid=_string(data["udid"], f"{where}.udid"), name=_string(data["name"], f"{where}.name"))
+
+
+def _decode_devices(value: object) -> tuple[Simulator, ...]:
+    if not isinstance(value, list):
+        raise DecodeError(f"devices: expected a list, found {type(value).__name__}")
+    out: list[Simulator] = []
+    for index, item in enumerate(value):
+        sim = _decode_simulator(item, where=f"devices[{index}]")
+        if sim is None:
+            raise DecodeError(f"devices[{index}]: expected an object, found NoneType")
+        out.append(sim)
+    devices = tuple(out)
+    _check_devices(devices)
+    return devices
 
 
 def _decode_baseline(value: object) -> Pac:
@@ -249,12 +299,20 @@ def decode(data: object) -> SessionRecord:
     Strict on purpose: what this accepts, `down` acts on. A record it accepted loosely — a missing
     key, a pid of `True`, a port of 0 — is a record something signalled or restored from. A key this
     reader does not know is read past: a record from a newer engine is read for the fields this one
-    knows.
+    knows. Version 1 records (single `simulator`) decode into `devices` for clean upgrades.
     """
     top = _object(data, "record")
-    _exact(top, ("version", "owner", "service", "baseline", "proxy", "simulator"), "record")
+    _exact(top, ("version",), "record")
     version = _integer(top["version"], "version")
-    if version != SESSION_VERSION:
+    devices: tuple[Simulator, ...]
+    if version == 1:
+        _exact(top, ("version", "owner", "service", "baseline", "proxy", "simulator"), "record")
+        sim = _decode_simulator(top["simulator"])
+        devices = (sim,) if sim is not None else ()
+    elif version == SESSION_VERSION:
+        _exact(top, ("version", "owner", "service", "baseline", "proxy", "devices"), "record")
+        devices = _decode_devices(top["devices"])
+    else:
         raise DecodeError(f"version: expected {SESSION_VERSION}, found {version}")
     return SessionRecord(
         version=version,
@@ -262,7 +320,7 @@ def decode(data: object) -> SessionRecord:
         service=_decode_service(top["service"]),
         baseline=_decode_baseline(top["baseline"]),
         proxy=_decode_ref(top["proxy"], "proxy"),
-        simulator=_decode_simulator(top["simulator"]),
+        devices=devices,
     )
 
 

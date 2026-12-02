@@ -98,7 +98,7 @@ SERVED = {
 
 def test_sequence_wait_succeeds_when_the_step_is_served(profile, runner, monkeypatch):
     monkeypatch.setattr(api, "_health", _health_over({}, {"serves": {"1": 1}}))
-    monkeypatch.setattr(api, "_get_json", lambda _path, timeout=2: [SERVED])
+    monkeypatch.setattr(api, "_get_json", lambda _path, timeout=2, **_kw: [SERVED])
     result = runner.invoke(cli.cli, ["sequence", "wait", "ovr_a", "--step", "1"])
     assert result.exit_code == 0
     assert "served step 1/2" in result.output
@@ -110,7 +110,7 @@ def test_sequence_wait_survives_the_serve_being_evicted_from_recent(profile, run
     traffic the serve's entry is gone before the next poll — and a wait reading only the traffic
     buffer timed out on something that happened. The counter in live state cannot be evicted."""
     monkeypatch.setattr(api, "_health", _health_over({}, {"serves": {"1": 1}}))
-    monkeypatch.setattr(api, "_get_json", lambda _path, timeout=2: [])
+    monkeypatch.setattr(api, "_get_json", lambda _path, timeout=2, **_kw: [])
     result = runner.invoke(cli.cli, ["sequence", "wait", "ovr_a", "--step", "1"])
     assert result.exit_code == 0
     assert "served step 1/2" in result.output
@@ -132,7 +132,7 @@ def test_sequence_wait_fails_fast_when_the_run_advances_past_the_step_without_se
     serves nothing. That wait can never be satisfied, and burning the rest of the timeout would
     blame the sequence for not serving rather than the traffic for advancing it."""
     monkeypatch.setattr(api, "_health", _health_over({}, {"nextStep": None, "exhausted": True}))
-    monkeypatch.setattr(api, "_get_json", lambda _path, timeout=2: [])
+    monkeypatch.setattr(api, "_get_json", lambda _path, timeout=2, **_kw: [])
     result = runner.invoke(cli.cli, ["sequence", "wait", "ovr_a", "--step", "1", "--timeout", "30"])
     assert result.exit_code == 1
     assert "advanced past step 1 without serving it" in result.output
@@ -143,7 +143,7 @@ def test_sequence_wait_survives_a_transient_health_failure(profile, runner, monk
     those are different claims, and the second one exits the wait."""
     responses = [_health_with()(), None, _health_with(serves={"1": 1})()]
     monkeypatch.setattr(api, "_health", lambda: responses.pop(0) if len(responses) > 1 else responses[0])
-    monkeypatch.setattr(api, "_get_json", lambda _path, timeout=2: [])
+    monkeypatch.setattr(api, "_get_json", lambda _path, timeout=2, **_kw: [])
     result = runner.invoke(cli.cli, ["sequence", "wait", "ovr_a", "--step", "1"])
     assert result.exit_code == 0
     assert "served step 1/2" in result.output
@@ -193,7 +193,7 @@ def test_sequence_wait_fails_fast_when_the_run_changes_mid_wait(profile, runner,
     """A reset mid-wait invalidates the baseline. Polling on regardless would burn the timeout and
     then blame the sequence for not serving."""
     monkeypatch.setattr(api, "_health", _health_over({}, {"runId": "r2"}))
-    monkeypatch.setattr(api, "_get_json", lambda _path, timeout=2: [])
+    monkeypatch.setattr(api, "_get_json", lambda _path, timeout=2, **_kw: [])
     result = runner.invoke(cli.cli, ["sequence", "wait", "ovr_a", "--step", "1"])
     assert result.exit_code == 1
     assert "was reset" in result.output
@@ -201,7 +201,7 @@ def test_sequence_wait_fails_fast_when_the_run_changes_mid_wait(profile, runner,
 
 def test_sequence_wait_fails_fast_when_the_rule_vanishes_mid_wait(profile, runner, monkeypatch):
     monkeypatch.setattr(api, "_health", _health_over({}, None))
-    monkeypatch.setattr(api, "_get_json", lambda _path, timeout=2: [])
+    monkeypatch.setattr(api, "_get_json", lambda _path, timeout=2, **_kw: [])
     result = runner.invoke(cli.cli, ["sequence", "wait", "ovr_a", "--step", "1"])
     assert result.exit_code == 1
     assert "was removed" in result.output
@@ -599,3 +599,97 @@ def test_prove_treats_a_reset_it_cannot_read_as_undrawn(profile, runner, monkeyp
     result = runner.invoke(cli.cli, ["prove", "ovr_a", "--", *touch])
     assert result.exit_code == 3, result.output
     assert not ran.exists()
+
+
+# MARK: - Per-simulator evidence scoping
+
+
+def test_assert_answered_with_run_reads_only_the_named_simulator(profile, runner, monkeypatch):
+    health = _health_payload(
+        activeScenario=None,
+        overrideCount=None,
+        sequences=None,
+        answers=None,
+        devices={
+            "SIM-A": {
+                "udid": "SIM-A",
+                "name": "iPhone A",
+                "activeScenario": "scen-a",
+                "overrideCount": 1,
+                "sequences": [],
+                "answers": [{"id": "ovr_a", "active": True, "count": 0, "runId": "run-a"}],
+            },
+            "SIM-B": {
+                "udid": "SIM-B",
+                "name": "iPhone B",
+                "activeScenario": "scen-b",
+                "overrideCount": 1,
+                "sequences": [],
+                "answers": [{"id": "ovr_a", "active": True, "count": 2, "runId": "run-b"}],
+            },
+        },
+    )
+    monkeypatch.setattr(api, "_health", lambda **_kw: health)
+
+    # SIM-B answered, SIM-A did not: asserting SIM-A fails with exit 1, asserting SIM-B passes.
+    res_a = runner.invoke(cli.cli, ["assert-answered", "ovr_a", "--run", "run-a", "--simulator", "SIM-A"])
+    assert res_a.exit_code == 1
+    res_b = runner.invoke(cli.cli, ["assert-answered", "ovr_a", "--run", "run-b", "--simulator", "SIM-B"])
+    assert res_b.exit_code == 0
+
+    # Omitting --simulator when 2 devices are attached, or naming a detached device, is exit 3 (unproven).
+    ambig = runner.invoke(cli.cli, ["assert-answered", "ovr_a", "--run", "run-a"])
+    assert ambig.exit_code == 3
+    detached = runner.invoke(cli.cli, ["assert-answered", "ovr_a", "--run", "run-a", "--simulator", "SIM-GONE"])
+    assert detached.exit_code == 3
+
+
+def test_prove_scopes_reset_and_assertion_to_the_named_simulator(profile, runner, monkeypatch):
+    sent_devices = []
+
+    def fake_control(path, method="GET", payload=None, timeout=3.0, *, device=None, port=None, unproven_exit=1):
+        sent_devices.append(device)
+        return {"scenario": "scen-a", "simulator": device or "SIM-A", "reset": {"ovr_a": "run-a"}}
+
+    health = _health_payload(
+        activeScenario=None,
+        answers=None,
+        sequences=None,
+        devices={
+            "SIM-A": {
+                "udid": "SIM-A",
+                "name": "iPhone A",
+                "activeScenario": "scen-a",
+                "overrideCount": 1,
+                "sequences": [],
+                "answers": [{"id": "ovr_a", "active": True, "count": 1, "runId": "run-a"}],
+            },
+            "SIM-B": {
+                "udid": "SIM-B",
+                "name": "iPhone B",
+                "activeScenario": "scen-b",
+                "overrideCount": 1,
+                "sequences": [],
+                "answers": [{"id": "ovr_a", "active": True, "count": 0, "runId": "run-b"}],
+            },
+        },
+    )
+    monkeypatch.setattr(api, "_control", fake_control)
+    monkeypatch.setattr(api, "_health", lambda **_kw: health)
+
+    res = runner.invoke(cli.cli, ["--simulator", "SIM-A", "prove", "ovr_a", "--", "true"])
+    assert res.exit_code == 0, res.output
+    assert sent_devices == ["SIM-A"]
+
+
+def test_prove_exits_3_on_truncated_reset_response(profile, runner, monkeypatch):
+    """An `IncompleteRead` while resetting is an assertion not made (exit 3), never a traceback."""
+    import http.client
+
+    def truncated(_request, _timeout=3.0):
+        raise http.client.IncompleteRead(b'{"reset":')
+
+    monkeypatch.setattr(api, "_open", truncated)
+    res = runner.invoke(cli.cli, ["prove", "ovr_a", "--", "true"])
+    assert res.exit_code == 3
+    assert "the action did not run" in res.output

@@ -14,9 +14,10 @@ import logging
 import os
 from datetime import UTC, datetime
 
-from mitmproxy import ctx, http
+from mitmproxy import connection, ctx, http, tls
 from mitmproxy.addonmanager import Loader
 
+import attribution
 import config
 import netproxy
 import ownership
@@ -36,6 +37,9 @@ _log = logging.getLogger("lyrebird")
 # CLI's 1.5s read timeout (`api._get_json`), because the CLI reads a silent health as a dead proxy —
 # so health answering late is the same failure as health not answering.
 _OBSERVE_DEADLINE = 1.0
+# How long `client_connected` waits for socket-to-simulator attribution before failing safe to
+# unattributed passthrough.
+_ATTRIBUTION_TIMEOUT = 2.0
 # mitmproxy's stream_large_bodies option is a size *string* ("Understands k/m/g"), not an int.
 STREAM_LARGE_BODIES = "512k"
 
@@ -61,12 +65,14 @@ def proxy_options() -> dict:
 
 
 class Lyrebird:
-    def __init__(self) -> None:
+    def __init__(self, attributor: attribution.Attributor | None = None) -> None:
         # The addon is what intercepts, so it is what needs the hosts. Loud on a malformed
         # profile: the SystemExit kills mitmdump at startup, which `up` reports with the log's
         # last lines rather than starting a proxy that intercepts nothing.
         config.reload_profile()
         self.store = Store()
+        self.attributor = attributor if attributor is not None else attribution.Attributor()
+        self._conn_attribution: dict[str, attribution.Attribution] = {}
         self.started_at = datetime.now(UTC).isoformat()
         self._control_started = False
         # The observation in flight, if any, and the last service it named. `_last_service` is what
@@ -93,14 +99,13 @@ class Lyrebird:
 
         import control  # local import so `import addon` (tests) doesn't require aiohttp
 
-        await control.start(self.store, self._meta)
+        await control.start(self.store, self._meta, on_detach=self.attributor.forget_device)
         _log.info(
-            "control http://%s:%s | proxy :%s | scenario '%s' (%d overrides)",
+            "control http://%s:%s | proxy :%s | %d scenario(s) loaded",
             config.CONTROL_HOST,
             config.CONTROL_PORT,
             config.PROXY_PORT,
-            self.store.active_name,
-            len(self.store.active_overrides()),
+            len(self.store.scenarios),
         )
         for problem in self.store.load_problems:
             _log.warning("%s", problem)
@@ -212,16 +217,87 @@ class Lyrebird:
         found = netproxy.active_service()
         return None if found is None else found.name
 
+    # MARK: - Connection attribution & TLS passthrough
+
+    async def client_connected(self, client: connection.Client) -> None:
+        """Attribute a client TCP connection to an attached simulator before TLS or HTTP begins.
+
+        Running here — before reading CONNECT/ClientHello — guarantees the client socket is still
+        ESTABLISHED, avoiding the short-lived connection race. Runs off the event loop and bounded
+        so a slow process scan never stalls serving traffic.
+        """
+        attached = tuple(self.store.devices.keys())
+        try:
+            result = await asyncio.wait_for(
+                asyncio.to_thread(self.attributor.resolve, client.peername, client.sockname, attached),
+                timeout=_ATTRIBUTION_TIMEOUT,
+            )
+        except TimeoutError:
+            result = attribution.Attribution(None, reason="lookup_timeout")
+        except Exception as error:
+            _log.warning("connection attribution failed; passing through untouched: %s", error)
+            result = attribution.Attribution(None, reason="lookup_error")
+        self._conn_attribution[client.id] = result
+
+    def client_disconnected(self, client: connection.Client) -> None:
+        self._conn_attribution.pop(client.id, None)
+
+    def _attribution_for(self, client: connection.Client) -> attribution.Attribution:
+        cached = self._conn_attribution.get(client.id)
+        if cached is not None:
+            return cached
+        try:
+            result = self.attributor.resolve(client.peername, client.sockname, tuple(self.store.devices.keys()))
+        except Exception as error:
+            _log.warning("connection attribution failed; passing through untouched: %s", error)
+            result = attribution.Attribution(None, reason="lookup_error")
+        self._conn_attribution[client.id] = result
+        return result
+
+    def tls_clienthello(self, data: tls.ClientHelloData) -> None:
+        """Blind-tunnel HTTPS for any client that is not an attached simulator.
+
+        Lyrebird trusts its CA only inside attached simulators — never in macOS Keychain — so
+        decrypting and passing through would break Mac tools and unattached simulators with TLS
+        certificate errors instead of proxying them upstream unmodified.
+        """
+        attr = self._attribution_for(data.context.client)
+        if attr.udid is not None and attr.udid in self.store.devices:
+            return
+        data.ignore_connection = True
+        sni = data.client_hello.sni
+        if sni and config.is_intercepted_host(sni):
+            self.store.record_recent(
+                {
+                    "method": "CONNECT",
+                    "host": sni,
+                    "path": "",
+                    "status": 0,
+                    "matched": None,
+                    "simulator": None,
+                    "unattributed": attr.reason or "detached",
+                }
+            )
+
     # MARK: - Interception
 
     async def request(self, flow: http.HTTPFlow) -> None:
         if not config.is_intercepted_host(flow.request.pretty_host):
             return
 
+        attr = self._attribution_for(flow.client_conn)
+        udid = attr.udid if attr.udid is not None and attr.udid in self.store.devices else None
+        flow.metadata["mock_simulator"] = udid
+        if udid is None:
+            # Never answer an unattributed client from somebody's scenario: pass through to
+            # upstream untouched and tag the entry in `recent` so a missing answer can be diagnosed.
+            flow.metadata["mock_unattributed"] = attr.reason or "detached"
+            return
+
         pathname = flow.request.path.split("?", 1)[0]
         query = dict(flow.request.query)
         body_text = flow.request.get_text(strict=False) or ""
-        override = self.store.find_override(flow.request.method, pathname, query, body_text)
+        override = self.store.find_override(flow.request.method, pathname, query, body_text, device=udid)
 
         # Capped by `rules.effective_delay_ms`, which is also what `describe_rewrite` reports — so a
         # rule cannot be described as waiting two minutes and then answer after one.
@@ -233,30 +309,35 @@ class Lyrebird:
             # it — which is why sequences need no generation or staleness tracking. A per-step delay
             # would break this, because you would have to pick the step first.
             await asyncio.sleep(delay_ms / 1000)
+            if udid not in self.store.devices:
+                # Detached while we slept: pass through untouched rather than serving a dead device.
+                flow.metadata["mock_simulator"] = None
+                flow.metadata["mock_unattributed"] = "detached"
+                return
             # The rules can move while we sleep: replaced, removed, or the whole scenario switched.
             # Re-select so the answer comes from what is live when it is produced — the same instant
             # the cursor is read. Holding the rule we captured before the sleep would serve the old
             # definition and then advance the new one, so the replacement's first step never runs.
             # The new rule's delay is deliberately not applied again: one request waits once.
-            override = self.store.find_override(flow.request.method, pathname, query, body_text)
+            override = self.store.find_override(flow.request.method, pathname, query, body_text, device=udid)
 
         if override is not None:
-            action, resolved, progress = self.store.resolve_override(override)
+            action, resolved, progress = self.store.resolve_override(override, device=udid)
             if progress is not None:
                 flow.metadata["mock_sequence"] = progress
-            self._answer(flow, action, resolved, override)
+            self._answer(flow, action, resolved, override, udid)
             # Cursors move only after the response is chosen, so a request is answered from the
             # state it arrived in — you never see your own write reflected in its own response.
-            self.store.bump_selected(override)
+            self.store.bump_selected(override, device=udid)
 
         # Unconditional, and deliberately outside the block above: a request that no override
         # answered — a DELETE going straight to the real backend — must still advance a rule that
         # is watching for it. That is the whole point of an explicit `advanceOn`.
-        advanced = self.store.advance_matching(flow.request.method, pathname, query, body_text)
+        advanced = self.store.advance_matching(flow.request.method, pathname, query, body_text, device=udid)
         if advanced:
             flow.metadata["mock_advanced"] = advanced
 
-    def _answer(self, flow: http.HTTPFlow, action: str, resolved: dict | None, override: dict) -> None:
+    def _answer(self, flow: http.HTTPFlow, action: str, resolved: dict | None, override: dict, udid: str) -> None:
         """Produce the answer, and record that this rule gave it.
 
         Crediting happens here rather than at `_record`, because this is the only place that knows
@@ -267,7 +348,7 @@ class Lyrebird:
         if action == rules.EXHAUSTED_ERROR:
             flow.response = self._exhausted_response(flow, override)
             flow.metadata["mock_matched"] = override["id"]  # an override did answer, with a 500
-            credit(self.store.answer_slot(override["id"]))
+            credit(self.store.answer_slot(override["id"], device=udid))
             return
         if resolved is None:
             return
@@ -286,7 +367,7 @@ class Lyrebird:
                 # Wholesale, so the constructor's `content-length: 0` does not survive beside a
                 # Transfer-Encoding the rule wrote.
                 response.headers = http.Headers([(k.encode(), v.encode()) for k, v in wire["headers"].items()])
-                response.raw_content = self.store.file_body(resolved["id"])
+                response.raw_content = self.store.file_body(resolved["id"], device=udid)
                 if "transfer-encoding" not in response.headers:
                     response.headers["content-length"] = str(len(response.raw_content))
             else:
@@ -301,14 +382,14 @@ class Lyrebird:
                 response.headers.pop("content-length", None)
             flow.response = response
             flow.metadata["mock_matched"] = resolved["id"]
-            credit(self.store.answer_slot(resolved["id"]))
+            credit(self.store.answer_slot(resolved["id"], device=udid))
         elif resolved.get("mode") == "patch":
             flow.metadata["mock_patch"] = resolved
             # Not credited yet: a patch has answered nothing until it merges into a real upstream
             # response, which `response()` decides. The *slot* is captured now rather than looked up
             # then, so a patch that lands after the scenario was switched credits the rule that was
             # actually consulted — see `store.credit`.
-            flow.metadata["mock_answer_slot"] = self.store.answer_slot(resolved["id"])
+            flow.metadata["mock_answer_slot"] = self.store.answer_slot(resolved["id"], device=udid)
 
     @staticmethod
     def _exhausted_response(flow: http.HTTPFlow, override: dict) -> http.Response:
@@ -363,7 +444,12 @@ class Lyrebird:
         status = flow.response.status_code if flow.response else 0
 
         if pending and flow.response is not None:
-            if self._apply_patch(flow.response, pending):
+            udid = flow.metadata.get("mock_simulator")
+            if udid is None or udid not in self.store.devices:
+                # The device was detached while upstream was in flight: leave the real response
+                # untouched instead of serving mocked content to a detached simulator.
+                flow.metadata["mock_patch_skipped"] = "detached"
+            elif self._apply_patch(flow.response, pending):
                 matched = pending["id"]
                 status = flow.response.status_code
                 slot = flow.metadata.get("mock_answer_slot")
@@ -402,6 +488,7 @@ class Lyrebird:
             flow.metadata.get("mock_sequence")
             or flow.metadata.get("mock_advanced")
             or flow.metadata.get("mock_matched")
+            or flow.metadata.get("mock_unattributed")
             or pending
         ):
             return
@@ -453,7 +540,11 @@ class Lyrebird:
             "path": pathname,
             "status": status,
             "matched": matched,
+            "simulator": flow.metadata.get("mock_simulator"),
         }
+        unattributed = flow.metadata.get("mock_unattributed")
+        if unattributed:
+            entry["unattributed"] = unattributed
         delay_ms = flow.metadata.get("mock_delay_ms")
         if delay_ms:
             entry["delayMs"] = delay_ms

@@ -461,3 +461,258 @@ def test_down_restores_over_a_network_whose_route_has_moved(runner, monkeypatch)
     assert result.exit_code == 0, result.output
     assert place.pac("Wi-Fi") == CORPORATE
     assert place.pac("Ethernet") == EMPTY
+
+
+# MARK: - Per-simulator detach, stale reaping, and `--all`
+
+
+def test_down_simulator_detaches_one_and_keeps_the_other_running(runner, monkeypatch):
+    from cli_doubles import fake_simctl
+    from ownership import Simulator
+
+    table = FakePsutil()
+    proxy = table.spawn_ref(config.CONTROL_PORT)
+    sim_a = Simulator("PHONE-A", "iPhone A")
+    sim_b = Simulator("PHONE-B", "iPhone B")
+    place = world(
+        monkeypatch,
+        record(proxy, devices=(sim_a, sim_b)),
+        services={"Wi-Fi": ("en0", ours())},
+        table=table,
+    )
+    fake_simctl(
+        monkeypatch,
+        [
+            {"udid": "PHONE-A", "name": "iPhone A", "state": "Booted"},
+            {"udid": "PHONE-B", "name": "iPhone B", "state": "Booted"},
+        ],
+    )
+
+    result = runner.invoke(cli.cli, ["down", "--simulator", "PHONE-A"])
+
+    assert result.exit_code == 0, result.output
+    assert "detached" in result.output and "PHONE-B" in result.output
+    assert place.pac() == ours(), "PAC stays installed while PHONE-B is still attached"
+    assert table.alive(proxy.pid), "proxy stays running"
+    remaining = place.journal()
+    assert isinstance(remaining, SessionRecord) and remaining.devices == (sim_b,)
+
+    # Detaching the last simulator stops the proxy and restores the PAC.
+    last = runner.invoke(cli.cli, ["down", "--simulator", "PHONE-B"])
+    assert last.exit_code == 0, last.output
+    assert place.pac() == ours_off()
+    assert place.journal() == Absent()
+    assert not table.alive(proxy.pid)
+
+
+def test_bare_down_refuses_when_two_booted_simulators_are_attached(runner, monkeypatch):
+    from cli_doubles import fake_simctl
+    from ownership import Simulator
+
+    table = FakePsutil()
+    proxy = table.spawn_ref(config.CONTROL_PORT)
+    sim_a = Simulator("PHONE-A", "iPhone A")
+    sim_b = Simulator("PHONE-B", "iPhone B")
+    place = world(
+        monkeypatch,
+        record(proxy, devices=(sim_a, sim_b)),
+        services={"Wi-Fi": ("en0", ours())},
+        table=table,
+    )
+    fake_simctl(
+        monkeypatch,
+        [
+            {"udid": "PHONE-A", "name": "iPhone A", "state": "Booted"},
+            {"udid": "PHONE-B", "name": "iPhone B", "state": "Booted"},
+        ],
+    )
+
+    result = runner.invoke(cli.cli, ["down"])
+
+    assert result.exit_code == 1
+    assert "2 simulators are attached" in result.output
+    assert "--simulator" in result.output and "--all" in result.output
+    assert place.pac() == ours()
+    assert table.alive(proxy.pid)
+
+
+def test_down_all_tears_down_multi_simulator_session_without_simctl(runner, monkeypatch):
+    from cli_doubles import fake_simctl
+    from ownership import Simulator
+
+    table = FakePsutil()
+    proxy = table.spawn_ref(config.CONTROL_PORT)
+    place = world(
+        monkeypatch,
+        record(proxy, devices=(Simulator("PHONE-A", "iPhone A"), Simulator("PHONE-B", "iPhone B"))),
+        services={"Wi-Fi": ("en0", ours())},
+        table=table,
+    )
+    sim_calls = fake_simctl(monkeypatch, [])
+
+    result = runner.invoke(cli.cli, ["down", "--all"])
+
+    assert result.exit_code == 0, result.output
+    assert sim_calls == [], "`down --all` must never depend on simctl"
+    assert place.pac() == ours_off()
+    assert place.journal() == Absent()
+    assert not table.alive(proxy.pid)
+
+
+def test_down_simulator_reaps_shutdown_sibling_and_restores_pac(runner, monkeypatch):
+    from cli_doubles import fake_simctl
+    from ownership import Simulator
+
+    table = FakePsutil()
+    proxy = table.spawn_ref(config.CONTROL_PORT)
+    place = world(
+        monkeypatch,
+        record(proxy, devices=(Simulator("PHONE-A", "iPhone A"), Simulator("PHONE-B", "iPhone B"))),
+        services={"Wi-Fi": ("en0", ours())},
+        table=table,
+    )
+    fake_simctl(
+        monkeypatch,
+        [
+            {"udid": "PHONE-A", "name": "iPhone A", "state": "Booted"},
+            {"udid": "PHONE-B", "name": "iPhone B", "state": "Shutdown"},
+        ],
+    )
+
+    result = runner.invoke(cli.cli, ["down", "--simulator", "PHONE-A"])
+
+    assert result.exit_code == 0, result.output
+    assert "reaped shut-down simulator" in result.output
+    assert place.pac() == ours_off()
+    assert place.journal() == Absent()
+    assert not table.alive(proxy.pid)
+
+
+def test_down_simulator_refuses_an_unknown_device(runner, monkeypatch):
+    from ownership import Simulator
+
+    table = FakePsutil()
+    proxy = table.spawn_ref(config.CONTROL_PORT)
+    place = world(
+        monkeypatch,
+        record(proxy, devices=(Simulator("PHONE-A", "iPhone A"),)),
+        services={"Wi-Fi": ("en0", ours())},
+        table=table,
+    )
+
+    result = runner.invoke(cli.cli, ["down", "--simulator", "NO-SUCH"])
+
+    assert result.exit_code == 1
+    assert "not attached" in result.output
+    assert place.pac() == ours()
+    assert table.alive(proxy.pid)
+
+
+def test_down_simulator_keeps_journal_when_detach_fails_on_live_proxy(runner, monkeypatch):
+    """If the proxy stays running and DELETE /devices fails, `down --simulator` must not drop the
+    device from the journal and claim success while the proxy is still mocking it."""
+    import supervisor
+    from cli_doubles import fake_simctl
+    from ownership import Simulator
+
+    table = FakePsutil()
+    proxy = table.spawn_ref(config.CONTROL_PORT)
+    sim_a = Simulator("PHONE-A", "iPhone A")
+    sim_b = Simulator("PHONE-B", "iPhone B")
+    place = world(
+        monkeypatch,
+        record(proxy, devices=(sim_a, sim_b)),
+        services={"Wi-Fi": ("en0", ours())},
+        table=table,
+    )
+    fake_simctl(
+        monkeypatch,
+        [
+            {"udid": "PHONE-A", "name": "iPhone A", "state": "Booted"},
+            {"udid": "PHONE-B", "name": "iPhone B", "state": "Booted"},
+        ],
+    )
+    monkeypatch.setattr(supervisor, "_detach_on_proxy", lambda _udid, _port, **_kw: (False, "connection reset"))
+
+    result = runner.invoke(cli.cli, ["down", "--simulator", "PHONE-A"])
+
+    assert result.exit_code == 1
+    assert "could not detach" in result.output
+    assert place.journal().devices == (sim_a, sim_b)
+
+
+def test_top_level_simulator_flag_contradicts_down_all_but_env_var_does_not(runner, monkeypatch):
+    from ownership import Simulator
+
+    table = FakePsutil()
+    proxy = table.spawn_ref(config.CONTROL_PORT)
+    place = world(
+        monkeypatch,
+        record(proxy, devices=(Simulator("PHONE-A", "iPhone A"), Simulator("PHONE-B", "iPhone B"))),
+        services={"Wi-Fi": ("en0", ours())},
+        table=table,
+    )
+
+    refused = runner.invoke(cli.cli, ["--simulator", "PHONE-A", "down", "--all"])
+    assert refused.exit_code == 2
+    assert "contradict" in refused.output
+    assert table.alive(proxy.pid)
+
+    # An ambient LYREBIRD_SIMULATOR in the shell must not block emergency `down --all`.
+    monkeypatch.setenv("LYREBIRD_SIMULATOR", "PHONE-A")
+    config.configure()
+    ok = runner.invoke(cli.cli, ["down", "--all"])
+    assert ok.exit_code == 0, ok.output
+    assert place.journal() == Absent()
+
+
+def test_down_simulator_without_profile_sends_journal_owner_fingerprint(runner, monkeypatch):
+    """`down --simulator` works from any working directory without `--profile`, so its DELETE call
+    must authorize with the session owner's profile fingerprint recorded in the journal rather than
+    whatever default profile `config` loaded."""
+    import api
+    from cli_doubles import fake_simctl
+    from ownership import Simulator
+
+    class _OkResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def read(self):
+            return b'{"ok": true}'
+
+    table = FakePsutil()
+    proxy = table.spawn_ref(config.CONTROL_PORT)
+    sim_a = Simulator("PHONE-A", "iPhone A")
+    sim_b = Simulator("PHONE-B", "iPhone B")
+    journal_owner = owner(fingerprint="deadbeef1234", state_root="/other/profile")
+    assert journal_owner.profile_fingerprint != config.PROFILE_FINGERPRINT
+    place = world(
+        monkeypatch,
+        record(proxy, owned_by=journal_owner, devices=(sim_a, sim_b)),
+        services={"Wi-Fi": ("en0", ours())},
+        table=table,
+    )
+    fake_simctl(
+        monkeypatch,
+        [
+            {"udid": "PHONE-A", "name": "iPhone A", "state": "Booted"},
+            {"udid": "PHONE-B", "name": "iPhone B", "state": "Booted"},
+        ],
+    )
+    seen = []
+
+    def fake_open(req, timeout):
+        seen.append((req.get_method(), req.full_url, req.get_header("X-lyrebird-profile")))
+        return _OkResponse()
+
+    monkeypatch.setattr(api, "_open", fake_open)
+
+    result = runner.invoke(cli.cli, ["down", "--simulator", "PHONE-A"])
+
+    assert result.exit_code == 0, result.output
+    assert seen == [("DELETE", f"http://127.0.0.1:{config.CONTROL_PORT}/__mock__/devices/PHONE-A", "deadbeef1234")]
+    assert place.journal().devices == (sim_b,)

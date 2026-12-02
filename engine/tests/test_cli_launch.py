@@ -14,7 +14,6 @@ import cli
 import config
 import ownership
 import session
-import supervisor
 from cli_doubles import (
     _PHONE,
     SILENT,
@@ -170,17 +169,19 @@ def test_up_use_accepts_a_grouped_name(profile, runner, monkeypatch):
 
 
 def test_up_prints_both_fingerprints_when_the_activation_is_refused_for_another_profile(profile, runner, monkeypatch):
-    """The port changed hands before the switch, so the PUT is answered by a proxy running someone
-    else's profile. `_control` prints the two fingerprints on its way out; what it cannot know is
-    what the refusal costs here, so `up` adds that the app was NOT relaunched — and neither
-    sentence may be lost to the other."""
+    """The port changed hands before the device attach/switch, so POST /devices is answered by a
+    proxy running someone else's profile. `_control` prints the two fingerprints on its way out;
+    what it cannot know is what the refusal costs here, so `up` adds that the app was NOT
+    relaunched — and neither sentence may be lost to the other."""
     real_control = api._control  # the 409 has to travel the path it travels in production
     state = _fake_proxy(monkeypatch)
     _up_with_a_proxy(profile, monkeypatch, state)
-    monkeypatch.setattr(api, "_control", real_control)
-    # Installed *after* `up`'s startup health reading has been decided on, because both go through
-    # the one transport: the refusal is what the activation PUT meets.
-    monkeypatch.setattr(supervisor, "_activate_scenario", _refusing(monkeypatch, real_control))
+
+    def refusing_control(path, method="GET", payload=None, timeout=3.0, **kwargs):
+        _answers_with_a_conflict(monkeypatch, {"error": "profile_mismatch", "running": "a1b2c3", "requested": "d4e5f6"})
+        return real_control(path, method, payload, timeout, **kwargs)
+
+    monkeypatch.setattr(api, "_control", refusing_control)
 
     result = runner.invoke(cli.cli, ["up", "--use", "orders-outage"])
 
@@ -189,16 +190,6 @@ def test_up_prints_both_fingerprints_when_the_activation_is_refused_for_another_
     assert "a1b2c3" in result.output, "say which profile actually holds the port"
     assert config.PROFILE_FINGERPRINT in result.output, "and which one was asked for"
     assert "NOT relaunched" in result.output
-
-
-def _refusing(monkeypatch, real_control):
-    """`_activate_scenario` against a control port the API answers 409 on."""
-
-    def activate(name):
-        _answers_with_a_conflict(monkeypatch, {"error": "profile_mismatch", "running": "a1b2c3", "requested": "d4e5f6"})
-        real_control("/__mock__/scenarios/active", "PUT", {"name": name})
-
-    return activate
 
 
 @pytest.mark.parametrize("bundle_id", ["com.example.Store", None], ids=["simBundleId set", "unset"])
@@ -228,16 +219,15 @@ def test_up_use_with_no_relaunch_still_selects_the_scenario(profile, runner, mon
     assert state["active"] == "orders-outage"
 
 
-def test_up_leaves_the_active_scenario_alone_when_no_use_is_given(profile, runner, monkeypatch):
-    """`up` is not a scenario switch. Selecting one unasked would rewind a scenario the operator
-    set up by hand before running it."""
-    state = _fake_proxy(monkeypatch, active="orders-outage")
+def test_up_attaches_with_default_scenario_when_no_use_is_given(profile, runner, monkeypatch):
+    """Without `--use`, a newly attached simulator begins on `default` before the app relaunches."""
+    state = _fake_proxy(monkeypatch, active="default")
     _up_with_a_proxy(profile, monkeypatch, state)
 
     result = runner.invoke(cli.cli, ["up"])
 
     assert result.exit_code == 0, result.output
-    assert state["events"] == [("relaunch", "com.example.Store")]
+    assert state["events"] == [("activate", "default"), ("relaunch", "com.example.Store")]
 
 
 @pytest.mark.parametrize(

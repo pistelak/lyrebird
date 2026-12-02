@@ -23,6 +23,8 @@ these belong to is [AGENTS.md](AGENTS.md).
 | The app came back without the mock after a relaunch | It was relaunched on another device. `lyrebird relaunch` uses the one `up` recorded |
 | 421 / 415 from the API | Missing `Host: 127.0.0.1:8088` or `Content-Type: application/json` — or just use the CLI |
 | 409 `profile_mismatch` | Another profile's proxy holds the port. `lyrebird down` first, or pass the `--profile` that is running |
+| 409 `device_required` / `down` says N simulators are attached | Several simulators are attached to one session. Pass `--simulator <udid>` (or `lyrebird down --all` to stop the whole session) |
+| `unattributed` in `/recent` | The connection did not belong to an attached simulator (e.g. a Mac tool, an unattached simulator, or a lookup race) and passed through to upstream untouched |
 | `path escapes …` in the load problems | A scenario file resolves outside `scenarios/` or outside the profile — usually a symlink. Symlink the whole profile instead |
 | A scenario file is on disk but the proxy does not have it | Same cause: reads are held to the same rule, so it is skipped at load. `lyrebird validate` names it |
 | A scenario file added or moved by hand is not in the list | The engine reads the files once. `lyrebird scenario reload` re-reads them — it resets run evidence, so `reset` after it, not before |

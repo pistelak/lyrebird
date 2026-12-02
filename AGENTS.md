@@ -48,9 +48,9 @@ The contract:
   `prove` and `assert-answered --run`: 1 = a rule answered nothing in your run; 3 = the assertion
   could not be made, or (`prove`) nothing was asserted because a reset was refused or the action
   failed — resolve the reported cause, then run it again.
-- **Simulator** — more than one booted → `up --simulator <udid>`. That picks the device for the CA
-  and the relaunch only: interception still covers the profile's hosts across the Mac and every
-  simulator.
+- **Simulator** — more than one booted → pass `--simulator <udid>` (or set `LYREBIRD_SIMULATOR`).
+  Each attached simulator gets its own active scenario, sequence cursors, answer counts and run ids;
+  the Mac's own tools and unattached simulators pass through to upstream unmodified.
 - **Proof** — `prove ID… -- ACTION…` proves the named rules answered in your run: it resets them,
   runs the action, and asserts each with its own run id, in one process. `--timeout N` waits for
   the answer instead of sleeping and hoping, and an action that returns before the app fetches
@@ -97,38 +97,54 @@ another `up --use NAME`.
 
 ### Which simulator
 
-`up` takes `--simulator UDID-OR-NAME`. That device is where the CA is trusted and
-where `--relaunch` / `simBundleId` relaunches the app, so a UI-test run should pass the same UDID
-it drives:
+`up` — and every device-scoped command (`use`, `reset`, `prove`, `assert-answered`, `sequence
+wait`, `recent`, `relaunch`, `status`, `down`) — takes `--simulator UDID-OR-NAME` (or top-level
+`lyrebird --simulator <udid> …`, or `LYREBIRD_SIMULATOR`):
 
 ```bash
-lyrebird --profile PATH up --use NAME --simulator <udid>   # `xcrun simctl list devices booted`
+lyrebird --profile PATH --simulator <udid> up --use NAME   # `xcrun simctl list devices booted`
+lyrebird --profile PATH --simulator <udid> prove ovr_x --timeout 30 -- ACTION…
+lyrebird --profile PATH --simulator <udid> down            # detach only this simulator
 ```
 
-With exactly one simulator booted you can leave it out. With several booted and no choice
-made, `up` **refuses and lists the booted devices** rather than let simctl pick one
-for you. `status` reports the device the session recorded (`simulator` in `--json`), and
-`lyrebird relaunch [BUNDLEID]` relaunches the app on that same device — use it instead of
-`xcrun simctl launch booted <bundleid>` mid-run.
+With exactly one simulator booted and attached you can leave `--simulator` out — the existing loop
+at the top of this file works unchanged. With several booted and no choice made, `up` **refuses and
+lists the booted devices** rather than let simctl pick one for you; with several attached and no
+choice made, device-scoped commands refuse and list the attached devices. `status --json` reports
+the attached devices under `devices` (and the sole/selected device under `simulator`), and
+`lyrebird relaunch [BUNDLEID]` relaunches on that device — use it instead of
+`xcrun simctl launch booted <bundleid>`.
 
-**It does not isolate traffic.** The PAC is installed on a network service and scoped by hostname,
-so every simulator on the Mac — and the Mac itself — routes the profile's hosts through the proxy;
-`--simulator` only decides where the CA is trusted and which app is relaunched. Do not treat device
-selection as a way to run two scenarios side by side.
+**Scenarios and run evidence are isolated per simulator.** One proxy and one host-scoped PAC serve
+the Mac, and the proxy attributes each incoming TCP connection to its simulator via `launchd_sim`
+process ancestry. Active scenario, sequence cursors, answer counts and run ids live per UDID.
+Connections that map to no attached simulator — the Mac's own tools (`curl`, browsers) and
+unattached simulators — are blind-tunnelled (HTTPS) or passed through (HTTP) to upstream unmodified,
+and recorded in `recent` as unattributed when they target a profile host.
 
 [engine/README.md — Which simulator](engine/README.md#which-simulator) has the rest: how names and
-UDIDs are matched, and what happens on a device that does or
-does not trust the CA.
+UDIDs are matched, connection attribution, and attach/detach recovery.
 
 ### Several agents on one Mac
 
-There is one session per user, so one agent at a time. The agent that ran `up` runs `down`; nobody
-else does. A second agent's `up` is refused, naming the session's port and profile. To wait for it,
-poll `LYREBIRD_CONTROL_PORT=<that port> lyrebird status --json` until `proxyUp` is `false` — that is
-permission to try `up` again, not proof the session is gone: `up` still refuses over a journal a
-failed `down` left behind, and says so. While a session is on, every simulator app on the profile's
-hosts is answered from that session's scenario and credits that agent's runs, so quit your app until
-it is your turn.
+Several agents sharing the **same profile** can run side by side, each on its own booted simulator:
+
+- **Attach:** the first `up --simulator X` starts the proxy and installs the PAC. A second agent's
+  `up --simulator Y` on the same profile trusts the CA in `Y`, attaches `Y` to the running proxy,
+  and relaunches `Y`'s app without disturbing `X`. Two agents picking the *same* simulator `X` are
+  still refused so they cannot clobber each other's scenario or run evidence.
+- **Work:** each agent passes `--simulator <udid>` (or exports `LYREBIRD_SIMULATOR=<udid>`) to
+  `use`, `reset`, `prove`, `assert-answered`, `sequence wait`, `relaunch` and `status`. Traffic
+  from `Y` never credits a run on `X` or advances `X`'s sequences.
+- **Detach:** each agent runs `down --simulator <udid>` on its own exit path. Detaching `X` leaves
+  `Y` intercepting; detaching the last live simulator stops the proxy and restores the previous PAC
+  settings (shut-down siblings are reaped automatically). Bare `lyrebird down` refuses while two or
+  more booted simulators are attached — pass `--simulator <udid>` to detach yours, or `--all` only
+  when intentionally tearing down the whole session.
+- **Different profiles:** one proxy serves one profile. If another profile owns the session, `up`
+  still refuses naming that session's port and profile; poll
+  `LYREBIRD_CONTROL_PORT=<that port> lyrebird status --json` until `proxyUp` is `false` before
+  trying `up` again.
 
 ## Five things worth knowing before you start
 

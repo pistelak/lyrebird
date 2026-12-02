@@ -16,11 +16,31 @@ from mitmproxy.addons import proxyserver
 from mitmproxy.test import taddons, tflow, tutils
 
 import addon
+import attribution
 import config
 import netproxy
 import ownership
 import rules
 import session
+
+
+class _StubAttributor(attribution.Attributor):
+    """Deterministic attributor for addon unit tests: maps client peername (or every flow) to a UDID."""
+
+    def __init__(self, mapping):
+        super().__init__()
+        self._mapping = mapping
+
+    def resolve(self, client_addr, proxy_addr, attached_udids):
+        if callable(self._mapping):
+            udid = self._mapping(client_addr, proxy_addr, attached_udids)
+        elif isinstance(self._mapping, dict):
+            udid = self._mapping.get(client_addr)
+        else:
+            udid = self._mapping
+        if udid is None:
+            return attribution.Attribution(None, reason="not_attached_simulator")
+        return attribution.Attribution(udid=udid, pid=12345)
 
 
 def scenario_file(profile, name, overrides):
@@ -36,9 +56,12 @@ def scenario_file(profile, name, overrides):
 
 
 def subject_with(profile, *overrides):
-    """An addon whose store loaded these rules from the profile's `default` scenario."""
+    """An addon whose store loaded these rules from the profile's `default` scenario, with one
+    attached simulator that every test flow is attributed to."""
     scenario_file(profile, "default", overrides)
-    return addon.Lyrebird()
+    subject = addon.Lyrebird(attributor=_StubAttributor("SIM-1"))
+    subject.store.attach_device("SIM-1", "iPhone 17 Pro")
+    return subject
 
 
 def test_proxy_options_are_accepted_by_mitmproxy(hosts):
@@ -1105,3 +1128,186 @@ def test_health_reports_an_observation_that_overran_as_an_unread_pac(monkeypatch
     meta = asyncio.run(addon.Lyrebird()._meta())
     assert meta["intercepting"] is False
     assert "did not finish" in meta["pacError"]
+
+
+# MARK: - Per-simulator attribution and unattributed passthrough
+
+
+def test_two_simulators_get_different_answers_and_isolated_evidence(hosts, profile):
+    scenario_file(
+        profile,
+        "scen-a",
+        [{"id": "ovr_shared", "mode": "replace", "status": 200, "match": {"path": "/api/item"}, "body": {"who": "A"}}],
+    )
+    scenario_file(
+        profile,
+        "scen-b",
+        [{"id": "ovr_shared", "mode": "replace", "status": 503, "match": {"path": "/api/item"}, "body": {"who": "B"}}],
+    )
+    attributor = _StubAttributor({("127.0.0.1", 50001): "SIM-A", ("127.0.0.1", 50002): "SIM-B"})
+    subject = addon.Lyrebird(attributor=attributor)
+    subject.store.attach_device("SIM-A", "iPhone A", "scen-a")
+    subject.store.attach_device("SIM-B", "iPhone B", "scen-b")
+
+    flow_a = _flow(path="/api/item")
+    flow_a.client_conn.peername = ("127.0.0.1", 50001)
+    flow_b = _flow(path="/api/item")
+    flow_b.client_conn.peername = ("127.0.0.1", 50002)
+
+    run_request(subject, flow_a)
+    subject.response(flow_a)
+
+    assert flow_a.response.status_code == 200
+    assert json.loads(flow_a.response.get_text()) == {"who": "A"}
+    assert subject.store.answer_states("SIM-A")[0]["count"] == 1
+    assert subject.store.answer_states("SIM-B")[0]["count"] == 0, "traffic from A must never credit B"
+
+    run_request(subject, flow_b)
+    subject.response(flow_b)
+
+    assert flow_b.response.status_code == 503
+    assert json.loads(flow_b.response.get_text()) == {"who": "B"}
+    assert subject.store.answer_states("SIM-B")[0]["count"] == 1
+    assert [e["simulator"] for e in subject.store.recent_list()] == ["SIM-B", "SIM-A"]
+
+
+def test_unattributed_https_is_blind_tunnelled_and_recorded_for_intercepted_hosts(hosts, profile):
+    """Mac tools and unattached simulators do not trust Lyrebird's CA, so their HTTPS connections
+    must be blind-tunnelled via `ignore_connection = True` rather than decrypted and passed through."""
+    from types import SimpleNamespace
+
+    subject = addon.Lyrebird(attributor=_StubAttributor({("127.0.0.1", 50001): "SIM-A"}))
+    subject.store.attach_device("SIM-A", "iPhone A")
+
+    # Mac host connection targeting an intercepted host: blind-tunnelled and visible in `recent`.
+    host_client = tflow.tclient_conn()
+    host_client.peername = ("127.0.0.1", 59999)
+    host_hello = SimpleNamespace(
+        context=SimpleNamespace(client=host_client),
+        client_hello=SimpleNamespace(sni="api.example.com"),
+        ignore_connection=False,
+    )
+    subject.tls_clienthello(host_hello)
+    assert host_hello.ignore_connection is True
+    recent = subject.store.recent_list()
+    assert len(recent) == 1
+    assert recent[0]["method"] == "CONNECT"
+    assert recent[0]["host"] == "api.example.com"
+    assert recent[0]["simulator"] is None
+    assert recent[0]["unattributed"] == "not_attached_simulator"
+
+    # Attached simulator connection: NOT ignored (decrypted and mocked).
+    sim_client = tflow.tclient_conn()
+    sim_client.peername = ("127.0.0.1", 50001)
+    sim_hello = SimpleNamespace(
+        context=SimpleNamespace(client=sim_client),
+        client_hello=SimpleNamespace(sni="api.example.com"),
+        ignore_connection=False,
+    )
+    subject.tls_clienthello(sim_hello)
+    assert sim_hello.ignore_connection is False
+
+
+def test_unattributed_http_passes_through_without_answering_or_crediting(hosts, profile):
+    scenario_file(
+        profile,
+        "default",
+        [{"id": "ovr_a", "mode": "replace", "status": 500, "match": {"path": "/api/item"}, "body": {"mock": True}}],
+    )
+    subject = addon.Lyrebird(attributor=_StubAttributor(None))
+    subject.store.attach_device("SIM-A", "iPhone A")
+
+    flow = _flow(path="/api/item")
+    run_request(subject, flow)
+    assert flow.response is None, "unattributed traffic must pass through untouched"
+    assert subject.store.answer_states("SIM-A")[0]["count"] == 0
+
+    flow.response = tutils.tresp(status_code=200)
+    subject.response(flow)
+    entry = subject.store.recent_list()[0]
+    assert entry["simulator"] is None
+    assert entry["matched"] is None
+    assert entry["unattributed"] == "not_attached_simulator"
+
+
+def test_detaching_a_device_during_a_delay_passes_through_untouched(hosts, profile, monkeypatch):
+    scenario_file(
+        profile,
+        "default",
+        [{"id": "slow", "mode": "replace", "status": 500, "delayMs": 100, "match": {"path": "/api/slow"}}],
+    )
+    subject = addon.Lyrebird(attributor=_StubAttributor("SIM-A"))
+    subject.store.attach_device("SIM-A", "iPhone A")
+
+    async def detach_during_sleep(_seconds):
+        subject.store.detach_device("SIM-A")
+
+    monkeypatch.setattr(asyncio, "sleep", detach_during_sleep)
+    flow = _flow(path="/api/slow")
+    run_request(subject, flow)
+    assert flow.response is None
+    assert flow.metadata["mock_unattributed"] == "detached"
+
+
+def test_attribution_exception_fails_safe_to_blind_tunnel_on_tls(hosts, profile):
+    """Any exception inside attribution must fail safe to `ignore_connection = True` so Mac and
+    unattached traffic is never decrypted or broken by a lookup error."""
+    from types import SimpleNamespace
+
+    class BoomAttributor(attribution.Attributor):
+        def resolve(self, client_addr, proxy_addr, attached_udids):
+            raise RuntimeError("kernel exploded")
+
+    subject = addon.Lyrebird(attributor=BoomAttributor())
+    subject.store.attach_device("SIM-A", "iPhone A")
+
+    client = tflow.tclient_conn()
+    client.peername = ("127.0.0.1", 59998)
+    hello = SimpleNamespace(
+        context=SimpleNamespace(client=client),
+        client_hello=SimpleNamespace(sni="api.example.com"),
+        ignore_connection=False,
+    )
+    subject.tls_clienthello(hello)
+    assert hello.ignore_connection is True
+    assert subject.store.recent_list()[0]["unattributed"] == "lookup_error"
+
+
+def test_pending_patch_is_skipped_when_device_detaches_before_response(hosts, profile):
+    """If a simulator detaches while an upstream response for a patch rule is in flight, the
+    detached app must receive the unmodified upstream response."""
+    scenario_file(
+        profile,
+        "default",
+        [{"id": "p", "mode": "patch", "match": {"path": "/api/item"}, "patch": {"injected": True}}],
+    )
+    subject = addon.Lyrebird(attributor=_StubAttributor("SIM-A"))
+    subject.store.attach_device("SIM-A", "iPhone A")
+
+    flow = _flow(path="/api/item")
+    run_request(subject, flow)
+    subject.store.detach_device("SIM-A")
+
+    flow.response = tutils.tresp(headers=((b"content-type", b"application/json"),), content=b'{"real": true}')
+    subject.response(flow)
+
+    assert json.loads(flow.response.get_text()) == {"real": True}
+    entry = subject.store.recent_list()[0]
+    assert entry["matched"] is None
+    assert entry["patchSkipped"] == "detached"
+
+
+def test_failed_unattributed_http_request_is_recorded_in_recent(hosts, profile):
+    """An unattributed HTTP request whose upstream fails before a response must still appear in
+    `/recent` with its unattributed reason so missing mocks can be diagnosed."""
+    subject = addon.Lyrebird(attributor=_StubAttributor(None))
+    subject.store.attach_device("SIM-A", "iPhone A")
+
+    flow = _flow(path="/api/item")
+    run_request(subject, flow)
+    subject.error(flow)
+
+    entry = subject.store.recent_list()[0]
+    assert entry["status"] == 0
+    assert entry["simulator"] is None
+    assert entry["unattributed"] == "not_attached_simulator"

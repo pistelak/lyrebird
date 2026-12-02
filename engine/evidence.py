@@ -9,6 +9,7 @@ import time
 import click
 
 import api
+import supervisor
 import ui
 
 
@@ -28,7 +29,14 @@ def _find_sequence(health: dict, override_id: str) -> dict | None:
 @click.argument("override_id")
 @click.option("--step", type=int, required=True, help="Which step to wait for (1-based).")
 @click.option("--timeout", default=30, help="Seconds to wait.")
-def sequence_wait(override_id: str, step: int, timeout: int) -> None:
+@click.option(
+    "--simulator",
+    "simulator_selector",
+    default=None,
+    metavar="UDID-OR-NAME",
+    help="Wait on this attached simulator's sequence.",
+)
+def sequence_wait(override_id: str, step: int, timeout: int, simulator_selector: str | None) -> None:
     """Block until a sequence serves a given step, in the run current when the wait began.
 
     Both timeout-shaped mistakes are answered up front instead: a step already served this run
@@ -42,13 +50,15 @@ def sequence_wait(override_id: str, step: int, timeout: int) -> None:
     drops it with the runtime entry it lives in, which is what makes it evidence about this run —
     see `store._rule_runtime`.
     """
+    selector = api.effective_simulator(simulator_selector)
     health = api._health()
     if health is None:
         # "Could not read it" is a different claim from "there is nothing here".
         click.echo(f"{ui.RED}✗ cannot reach the control API — is the proxy up?{ui.R}")
         raise SystemExit(1)
     api._require_same_profile(health)
-    state = _find_sequence(health, override_id)
+    device_udid, view = api.resolve_device_in_health(health, selector)
+    state = _find_sequence(view, override_id)
     if state is None:
         click.echo(f"{ui.RED}✗ no sequence '{override_id}' in the active scenario{ui.R}")
         raise SystemExit(1)
@@ -75,6 +85,7 @@ def sequence_wait(override_id: str, step: int, timeout: int) -> None:
         )
         raise SystemExit(1)
 
+    poll_selector = device_udid if device_udid is not None else selector
     deadline = time.time() + timeout
     unreachable = False
     current: dict | None = None
@@ -86,7 +97,8 @@ def sequence_wait(override_id: str, step: int, timeout: int) -> None:
             unreachable = False
             # Re-checked: this wait's baseline is a run id from whichever store answered first.
             api._require_same_profile(current_health)
-            current = _find_sequence(current_health, override_id)
+            _udid, current_view = api.resolve_device_in_health(current_health, poll_selector)
+            current = _find_sequence(current_view, override_id)
             if current is None or current.get("runId") != run_id:
                 what = "was removed" if current is None else "was reset"
                 click.echo(
@@ -97,7 +109,7 @@ def sequence_wait(override_id: str, step: int, timeout: int) -> None:
                 detail = next(
                     (
                         e
-                        for e in api._get_json("/__mock__/recent", timeout=2) or []
+                        for e in api._get_json("/__mock__/recent", timeout=2, device=device_udid) or []
                         if e.get("sequenceId") == override_id
                         and e.get("runId") == run_id
                         and e.get("selectedStep") == step
@@ -144,7 +156,14 @@ def sequence_wait(override_id: str, step: int, timeout: int) -> None:
 @click.command()
 @click.argument("override_id", metavar="[ID]", required=False)
 @click.option("--json", "as_json", is_flag=True, help="Machine-readable output.")
-def reset(override_id: str | None, as_json: bool) -> None:
+@click.option(
+    "--simulator",
+    "simulator_selector",
+    default=None,
+    metavar="UDID-OR-NAME",
+    help="Reset runtime state only on this attached simulator.",
+)
+def reset(override_id: str | None, as_json: bool, simulator_selector: str | None) -> None:
     """Start a fresh run: rewind sequences to step 1 and clear answer counts.
 
     With no ID, resets every rule in the active scenario. Run this immediately before the action you
@@ -158,12 +177,16 @@ def reset(override_id: str | None, as_json: bool) -> None:
     Run state is in memory, so this is also the only way to replay a scenario without switching
     scenarios.
     """
-    result = api._control("/__mock__/reset", "POST", {"id": override_id} if override_id else {})
+    device = supervisor._resolve_device_for_command(simulator_selector)
+    result = api._control("/__mock__/reset", "POST", {"id": override_id} if override_id else {}, device=device)
     reset_ids = result.get("reset") or {}
     if as_json:
         # A formatting flag decides how this is printed and nothing else: same call, same exit,
         # same meaning — including the empty case, which is a real answer ("no rules here").
-        click.echo(json.dumps({"scenario": result.get("scenario"), "reset": reset_ids}, indent=2))
+        out: dict[str, object] = {"scenario": result.get("scenario"), "reset": reset_ids}
+        if result.get("simulator") is not None:
+            out["simulator"] = result["simulator"]
+        click.echo(json.dumps(out, indent=2))
         return
     if not reset_ids:
         click.echo(f"{ui.DIM}no rules in '{result.get('scenario')}' — nothing to reset{ui.R}")
@@ -228,7 +251,14 @@ def _require_run(override_id: str, state: dict, required: str) -> None:
     help="Require the answer to belong to this run id (printed by `lyrebird reset`).",
 )
 @click.option("--timeout", default=0, help="Seconds to wait for the first answer (0 checks now).")
-def assert_answered(override_id: str, required_run: str | None, timeout: int) -> None:
+@click.option(
+    "--simulator",
+    "simulator_selector",
+    default=None,
+    metavar="UDID-OR-NAME",
+    help="Assert against this attached simulator's run state.",
+)
+def assert_answered(override_id: str, required_run: str | None, timeout: int, simulator_selector: str | None) -> None:
     """Exit non-zero unless that rule has answered a request in the run you name.
 
     The assertion a test can make about its own setup. A negative UI assertion — "this section is
@@ -252,15 +282,21 @@ def assert_answered(override_id: str, required_run: str | None, timeout: int) ->
       1  the rule is in that run and has answered nothing (including: it is inactive)
       3  the run you named is not the rule's current run, the rule is not in the active scenario at
          all, or nothing could be read about it — an unreachable proxy, one too old to report
-         runs, or another profile's proxy holding the port
+         runs, another profile's proxy holding the port, or a detached/ambiguous simulator
 
     \b
     Without --run, every failure is 1.
     """
-    _assert_answered(override_id, required_run, timeout)
+    _assert_answered(override_id, required_run, timeout, simulator_selector=simulator_selector)
 
 
-def _assert_answered(override_id: str, required_run: str | None, timeout: int) -> None:
+def _assert_answered(
+    override_id: str,
+    required_run: str | None,
+    timeout: int,
+    *,
+    simulator_selector: str | None = None,
+) -> None:
     """The body of `assert-answered`: prints the verdict, returns on success and raises `SystemExit`
     with the command's code on every failure. `prove` calls it once per rule and catches the exit —
     this module's one error channel, including the exits `api` raises — so one rule's verdict
@@ -278,6 +314,7 @@ def _assert_answered(override_id: str, required_run: str | None, timeout: int) -
     # single branch for "re-establish the boundary" rather than a list of special cases. Without
     # --run there is no boundary to be unable to check, and each of these is 1.
     unproven = _ASSERTION_NOT_MADE if required_run else _ANSWERED_NONE
+    selector = api.effective_simulator(simulator_selector)
 
     deadline = time.time() + timeout
     while True:
@@ -288,7 +325,8 @@ def _assert_answered(override_id: str, required_run: str | None, timeout: int) -
             click.echo(f"{ui.RED}✗ cannot reach the control API — is the proxy up?{ui.R}")
             raise SystemExit(unproven)
         api._require_same_profile(health, unproven_exit=unproven)
-        if "answers" not in health:
+        _udid, view = api.resolve_device_in_health(health, selector, unproven_exit=unproven)
+        if "answers" not in view or view["answers"] is None:
             click.echo(
                 f"{ui.RED}✗ this proxy does not report answer counts — restart it "
                 f"(`lyrebird down && lyrebird up`) to pick up the current engine.{ui.R}"
@@ -298,10 +336,10 @@ def _assert_answered(override_id: str, required_run: str | None, timeout: int) -
             # have to learn that one flavour of version skew arrives as 1.
             raise SystemExit(unproven)
 
-        state = next((s for s in health["answers"] if s.get("id") == override_id), None)
+        state = next((s for s in view["answers"] if s.get("id") == override_id), None)
         if state is None:
             # A typo must not read as "it never fired": different bug, different fix.
-            active = health.get("activeScenario")
+            active = view.get("activeScenario")
             click.echo(f"{ui.RED}✗ no rule '{override_id}' in scenario '{active}'{ui.R}")
             if required_run:
                 # The rule can also vanish *during* the wait — a scenario switched to one that does
@@ -368,7 +406,14 @@ class _ActionCommand(click.Command):
     default=0,
     help="Seconds to wait for each rule's first answer (0 checks now).",
 )
-def prove(ids: tuple[str, ...], timeout: int) -> None:
+@click.option(
+    "--simulator",
+    "simulator_selector",
+    default=None,
+    metavar="UDID-OR-NAME",
+    help="Prove rules on this attached simulator.",
+)
+def prove(ids: tuple[str, ...], timeout: int, simulator_selector: str | None) -> None:
     """Reset the named rules, run ACTION, then assert each one answered in the run that reset started.
 
     The four-command sequence — `reset ID --json`, keep the run id, run the action,
@@ -384,8 +429,9 @@ def prove(ids: tuple[str, ...], timeout: int) -> None:
       0  every rule answered, in the run its reset started
       1  a rule answered nothing in that run (including: it is inactive)
       3  nothing was asserted, or an assertion could not be made: a reset was refused (unknown rule,
-         proxy unreachable or running another profile) and the action never ran; the action failed
-         to start or exited non-zero; or `assert-answered --run` could not be made for a rule
+         proxy unreachable, running another profile, or detached/ambiguous simulator) and the action
+         never ran; the action failed to start or exited non-zero; or `assert-answered --run` could
+         not be made for a rule
     """
     action = click.get_current_context().meta["action"]
     if not action:
@@ -394,21 +440,32 @@ def prove(ids: tuple[str, ...], timeout: int) -> None:
         # A rule named twice would be reset twice and the first run id lost: refused, not deduped.
         raise click.UsageError(f"a rule is named more than once: {' '.join(ids)}")
 
+    try:
+        device = supervisor._resolve_device_for_command(simulator_selector)
+    except SystemExit:
+        click.echo(f"{ui.RED}✗ could not resolve simulator — the action did not run; nothing asserted.{ui.R}")
+        raise SystemExit(_ASSERTION_NOT_MADE) from None
+
     runs: dict[str, str] = {}
+    pinned_device: str | None = device
     for override_id in ids:
         try:
-            result = api._control("/__mock__/reset", "POST", {"id": override_id})
+            result = api._control("/__mock__/reset", "POST", {"id": override_id}, device=pinned_device)
         except (SystemExit, ValueError):
             # `_control` exits 1 for every failure (and lets a malformed body raise), which here would
             # read as "answered nothing" — and the action must not run on an undrawn boundary:
             # test_prove_refuses_to_act_on_a_boundary_it_could_not_draw.
             click.echo(f"{ui.RED}✗ could not reset '{override_id}' — the action did not run; nothing asserted.{ui.R}")
             raise SystemExit(_ASSERTION_NOT_MADE) from None
-        reset = result.get("reset") if isinstance(result, dict) else None
-        run_id = reset.get(override_id) if isinstance(reset, dict) else None
+        reset_map = result.get("reset") if isinstance(result, dict) else None
+        run_id = reset_map.get(override_id) if isinstance(reset_map, dict) else None
         if not run_id:
             click.echo(f"{ui.RED}✗ the proxy reported no run id for '{override_id}' — nothing asserted.{ui.R}")
             raise SystemExit(_ASSERTION_NOT_MADE)
+        if pinned_device is None and isinstance(result, dict) and isinstance(result.get("simulator"), str):
+            # Pin the subsequent assertions to the exact device `reset` acted on, so another
+            # simulator attaching mid-action cannot make this proof ambiguous.
+            pinned_device = result["simulator"]
         runs[override_id] = run_id
 
     try:
@@ -425,7 +482,7 @@ def prove(ids: tuple[str, ...], timeout: int) -> None:
     worst = 0
     for override_id, run_id in runs.items():
         try:
-            _assert_answered(override_id, run_id, timeout)
+            _assert_answered(override_id, run_id, timeout, simulator_selector=pinned_device)
             code = 0
         except SystemExit as failure:
             # Only 1 is "the assertion was made and failed"; anything else that escapes — including
