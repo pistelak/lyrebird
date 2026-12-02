@@ -8,12 +8,17 @@ struct MockClient: Sendable {
     /// as an unscoped caller and answers for whatever profile it is running; the model refuses to
     /// make such a call rather than trusting the answer.
     var profile: String?
+    /// Attached simulator UDID to scope device-bound reads and writes. Nil omits the header so
+    /// single-device and older engines keep their default behavior.
+    var device: String? = nil
     /// Injectable so a test can drive the client through a stub `URLProtocol`. The app never sets
     /// it; `.shared` is what ships.
     var session: URLSession = .shared
 
     /// The scoping header `control._guard` compares against the running profile's fingerprint.
     static let profileHeader = "X-Lyrebird-Profile"
+    /// The scoping header `control` uses to select one attached simulator's runtime state.
+    static let deviceHeader = "X-Lyrebird-Device"
 
     /// What a health read found. The three cases are three different claims: `.down` says nothing
     /// is listening, `.unreadable` says something answered and could not be understood, and only
@@ -73,6 +78,7 @@ struct MockClient: Sendable {
         var request = URLRequest(url: url)
         request.httpMethod = method
         if let profile { request.setValue(profile, forHTTPHeaderField: Self.profileHeader) }
+        if let device, !device.isEmpty { request.setValue(device, forHTTPHeaderField: Self.deviceHeader) }
         return request
     }
 

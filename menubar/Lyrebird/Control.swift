@@ -326,8 +326,14 @@ enum Control {
         await lyrebird(["up"])
     }
 
-    static func down() async -> Result {
-        await lyrebird(["down"])
+    static func downCommand(simulator: String? = nil, all: Bool = false) -> [String] {
+        if all { return ["down", "--all"] }
+        if let simulator, !simulator.isEmpty { return ["down", "--simulator", simulator] }
+        return ["down"]
+    }
+
+    static func down(simulator: String? = nil, all: Bool = false) async -> Result {
+        await lyrebird(downCommand(simulator: simulator, all: all))
     }
 
     /// The argv Relaunch runs. Named separately so a test can read it without starting anything.
@@ -337,11 +343,12 @@ enum Control {
     /// relaunch the app on a device that never got Lyrebird's CA — while the menu went on saying
     /// INTERCEPT ACTIVE. `lyrebird relaunch` uses the device `up` recorded, and refuses with its
     /// own message when there is no single device it can mean. The app never names `booted`.
-    static func relaunchCommand(bundleId: String) -> [String] {
-        ["relaunch", bundleId]
+    static func relaunchCommand(bundleId: String, simulator: String? = nil) -> [String] {
+        if let simulator, !simulator.isEmpty { return ["relaunch", "--simulator", simulator, bundleId] }
+        return ["relaunch", bundleId]
     }
 
-    static func relaunch(bundleId: String) async -> Result {
-        await lyrebird(relaunchCommand(bundleId: bundleId))
+    static func relaunch(bundleId: String, simulator: String? = nil) async -> Result {
+        await lyrebird(relaunchCommand(bundleId: bundleId, simulator: simulator))
     }
 }

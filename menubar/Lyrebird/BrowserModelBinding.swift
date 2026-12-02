@@ -7,6 +7,7 @@ extension BrowserContent {
             status: model.status, rulesRead: Self.rules(of: model),
             recentRead: model.recentRead, recentPlaceholder: model.recentPlaceholder,
             scenarios: model.scenarios, busy: model.busy, lastError: model.lastError,
+            canMutateDeviceState: model.canMutateDeviceState,
             previewRead: model.previewRead)
     }
 
@@ -41,7 +42,10 @@ extension StatusItemController.Content {
             status: model.status, statusLine: model.statusLine, stopsRatherThanStarts: model.stopsRatherThanStarts,
             busy: model.busy, simBundleId: model.simBundleId, lastError: model.lastError,
             scenarios: model.scenarios, scenariosPlaceholder: model.scenariosPlaceholder,
-            recent: model.recent, recentPlaceholder: model.recentPlaceholder)
+            recent: model.recent, recentPlaceholder: model.recentPlaceholder,
+            devices: model.attachedDevices, selectedDeviceUDID: model.selectedDevice?.udid,
+            canMutateDeviceState: model.canMutateDeviceState,
+            stopAllSessions: model.healthHasMultipleDevices)
     }
 }
 
@@ -49,6 +53,8 @@ extension StatusItemController {
     convenience init(model: AppModel) {
         self.init(content: Content(model: model))
         onToggle = { Task { await model.toggle() } }
+        onDetachDevice = { udid in Task { await model.detachDevice(udid) } }
+        onSelectDevice = { udid in Task { await model.selectDevice(udid) } }
         onRelaunch = { Task { await model.relaunchApp() } }
         onActivate = { name in Task { await model.activate(name) } }
         onClear = { Task { await model.clearRecent() } }

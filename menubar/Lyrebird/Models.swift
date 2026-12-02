@@ -1,5 +1,20 @@
 import Foundation
 
+/// One simulator attached to the running proxy, as reported under `Health.devices`.
+struct DeviceSummary: Codable, Sendable, Equatable, Identifiable {
+    var udid: String
+    var name: String
+    var activeScenario: String
+    var overrideCount: Int
+    var id: String { udid }
+
+    /// Appends a short UDID prefix when two attached simulators share the same display name.
+    func displayLabel(among devices: [DeviceSummary]) -> String {
+        let duplicate = devices.contains { $0.udid != udid && $0.name == name }
+        return duplicate ? "\(name) (\(String(udid.prefix(8))))" : name
+    }
+}
+
 /// Only the fields the app actually renders. Unknown JSON keys are ignored by the decoder.
 struct Health: Codable, Sendable, Equatable {
     var activeScenario: String?
@@ -22,6 +37,16 @@ struct Health: Codable, Sendable, Equatable {
     /// `orders-outage.json: backup.json` leaves a line that begins exactly like a problem with
     /// `orders-outage`, and the sidebar would mark a scenario that loaded whole.
     var scenariosNotWhole: [String: [String]]?
+    /// Attached simulators keyed by UDID. Absent on older engines that serve a single global run.
+    var devices: [String: DeviceSummary]?
+
+    /// Attached simulators in a stable display order so menu and toolbar items do not jump across polls.
+    var sortedDevices: [DeviceSummary] {
+        (devices?.values ?? [:].values).sorted { lhs, rhs in
+            let order = lhs.name.localizedCaseInsensitiveCompare(rhs.name)
+            return order == .orderedSame ? lhs.udid < rhs.udid : order == .orderedAscending
+        }
+    }
 }
 
 struct ScenarioSummary: Codable, Sendable, Equatable, Identifiable {
@@ -44,7 +69,8 @@ struct ScenarioSummary: Codable, Sendable, Equatable, Identifiable {
 }
 
 struct ScenarioList: Codable, Sendable, Equatable {
-    var active: String
+    /// Active scenario for the scoped simulator, or nil when no single simulator is scoped.
+    var active: String?
     var scenarios: [ScenarioSummary]
 
     /// The scenarios split into the root's and one entry per folder, folders sorted by name.
@@ -71,6 +97,9 @@ struct ScenarioList: Codable, Sendable, Equatable {
     /// says it is showing one thing while showing another. When the active name is not in the list
     /// at all (it was deleted between polls) the caption says so rather than implying a folder.
     func shownFolder() -> (caption: String?, scenarios: [ScenarioSummary]) {
+        guard let active, !active.isEmpty else {
+            return (nil, scenarios.filter { $0.group.isEmpty })
+        }
         guard let current = scenarios.first(where: { $0.name == active }) else {
             let root = scenarios.filter { $0.group.isEmpty }
             return ("\(active) is not in this profile", root)
@@ -98,6 +127,7 @@ struct RecentEntry: Codable, Sendable, Equatable {
     /// Engine timestamp; together with the counter, distinguishes events after a proxy restart.
     var time: String? = nil
     var method: String
+    var host: String? = nil
     var path: String
     var status: Int
     /// The rule that answered. Nil for a request no override answered.
@@ -113,6 +143,20 @@ struct RecentEntry: Codable, Sendable, Equatable {
     /// happened, and the cursor has moved since.
     var selectedStep: Int? = nil
     var runId: String? = nil
+    /// Attached simulator UDID that originated this request, if attributed.
+    var simulator: String? = nil
+    /// Engine reason string when the connection belonged to no attached simulator (for example,
+    /// `"not_attached_simulator"` or `"detached"`).
+    var unattributed: String? = nil
+
+    var isUnattributed: Bool {
+        unattributed?.isEmpty == false
+    }
+
+    /// CONNECT entries carry the SNI in `host` with an empty `path`.
+    var displayPath: String {
+        path.isEmpty ? (host ?? "") : path
+    }
 }
 
 // MARK: - Rules snapshot

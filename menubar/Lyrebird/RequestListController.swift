@@ -127,7 +127,7 @@ final class RequestListController: NSViewController {
         activate.isHidden = state.showsRecent
         activate.toolTip = "Use this scenario to answer subsequent requests"
         activate.isEnabled =
-            !content.busy && state.scenario != content.scenarios?.active
+            !content.busy && content.canMutateDeviceState && state.scenario != content.scenarios?.active
             && content.scenarios?.scenarios.contains(where: { $0.name == state.scenario }) == true
         clear.isHidden = !state.showsRecent
         clear.isEnabled = !content.busy && !content.recent.isEmpty

@@ -11,6 +11,8 @@ struct BrowserContent {
     var scenarios: ScenarioList?
     var busy: Bool
     var lastError: String?
+    /// False when a multi-device engine explicitly reports zero attached simulators.
+    var canMutateDeviceState: Bool = true
     /// The file preview, present only while the proxy is stopped. A failed preview is present too:
     /// its reason is what the rules panes show, not "Proxy is not running."
     var previewRead: AppModel.PreviewRead? = nil
