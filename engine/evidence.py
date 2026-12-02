@@ -314,7 +314,7 @@ def _assert_answered(
     # single branch for "re-establish the boundary" rather than a list of special cases. Without
     # --run there is no boundary to be unable to check, and each of these is 1.
     unproven = _ASSERTION_NOT_MADE if required_run else _ANSWERED_NONE
-    selector = api.effective_simulator(simulator_selector)
+    poll_selector = api.effective_simulator(simulator_selector)
 
     deadline = time.time() + timeout
     while True:
@@ -325,7 +325,11 @@ def _assert_answered(
             click.echo(f"{ui.RED}✗ cannot reach the control API — is the proxy up?{ui.R}")
             raise SystemExit(unproven)
         api._require_same_profile(health, unproven_exit=unproven)
-        _udid, view = api.resolve_device_in_health(health, selector, unproven_exit=unproven)
+        udid, view = api.resolve_device_in_health(health, poll_selector, unproven_exit=unproven)
+        if udid is not None:
+            # Pin to the UDID matched on the first poll so a simulator detached and replaced by
+            # another sharing the same display name cannot satisfy this assertion.
+            poll_selector = udid
         if "answers" not in view or view["answers"] is None:
             click.echo(
                 f"{ui.RED}✗ this proxy does not report answer counts — restart it "
@@ -441,7 +445,7 @@ def prove(ids: tuple[str, ...], timeout: int, simulator_selector: str | None) ->
         raise click.UsageError(f"a rule is named more than once: {' '.join(ids)}")
 
     try:
-        device = supervisor._resolve_device_for_command(simulator_selector)
+        device = supervisor._resolve_device_for_command(simulator_selector, unproven_exit=_ASSERTION_NOT_MADE)
     except SystemExit:
         click.echo(f"{ui.RED}✗ could not resolve simulator — the action did not run; nothing asserted.{ui.R}")
         raise SystemExit(_ASSERTION_NOT_MADE) from None

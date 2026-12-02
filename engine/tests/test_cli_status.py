@@ -484,3 +484,35 @@ def test_status_fails_when_a_journalled_simulator_is_missing_from_the_running_pr
     result = runner.invoke(cli.cli, ["status", "--json"])
     assert result.exit_code == 1
     assert json.loads(result.output)["intercepting"] is False
+
+
+def test_status_requires_a_usable_attachment_on_current_engine_while_keeping_legacy_compat(
+    profile, runner, monkeypatch
+):
+    """Finding #11: explicit `devices: {}` fails readiness even with a healthy PAC and empty
+    journal device list, while healthy multi-device unscoped status and legacy proxies (omitting
+    `devices`) continue to exit 0."""
+    import api
+    import procs
+
+    table = FakePsutil()
+    proxy = table.spawn_ref(config.CONTROL_PORT)
+    network = FakeNetwork({"Wi-Fi": ("en0", ours())})
+    network.install(monkeypatch)
+    monkeypatch.setattr(procs, "psutil", table)
+    write_journal(record(proxy, devices=()))
+
+    # 1. Current engine explicitly reporting zero attached simulators -> exit 1, intercepting=False.
+    empty_health = _health_payload(pid=proxy.pid, activeScenario=None, overrideCount=None, devices={})
+    monkeypatch.setattr(api, "_health", lambda *_a, **_kw: empty_health)
+    res_empty = runner.invoke(cli.cli, ["status", "--json"])
+    assert res_empty.exit_code == 1
+    assert json.loads(res_empty.output)["intercepting"] is False
+
+    # 2. Legacy engine omitting `devices` entirely -> exit 0, intercepting=True.
+    legacy_health = _health_payload(pid=proxy.pid)
+    assert "devices" not in legacy_health
+    monkeypatch.setattr(api, "_health", lambda *_a, **_kw: legacy_health)
+    res_legacy = runner.invoke(cli.cli, ["status", "--json"])
+    assert res_legacy.exit_code == 0, res_legacy.output
+    assert json.loads(res_legacy.output)["intercepting"] is True

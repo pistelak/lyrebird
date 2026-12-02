@@ -65,3 +65,43 @@ def test_a_refused_reload_reports_nothing_reloaded(sent):
 
     assert result.exit_code == 1
     assert "reloaded" not in result.output
+
+
+def test_recent_shows_connect_host_in_human_output_and_preserves_json_fields(sent):
+    """Finding #16: blind-tunnel CONNECT entries have an empty `path` and carry their destination
+    in `host`; human-readable `recent` must show the host while `--json` keeps raw fields."""
+    import json
+
+    entries = [
+        {
+            "id": "1",
+            "method": "CONNECT",
+            "host": "api.example.com",
+            "path": "",
+            "status": 0,
+            "matched": None,
+            "simulator": None,
+            "unattributed": "not_attached_simulator",
+        },
+        {
+            "id": "2",
+            "method": "CONNECT",
+            "host": "shop.example.com",
+            "path": "",
+            "status": 0,
+            "matched": None,
+            "simulator": None,
+            "unattributed": "not_attached_simulator",
+        },
+    ]
+    sent["answers"][("/__mock__/recent", "GET")] = entries
+
+    human = _run(scenario.recent)
+    assert human.exit_code == 0, human.output
+    assert "api.example.com" in human.output
+    assert "shop.example.com" in human.output
+    assert "unattributed: not_attached_simulator" in human.output
+
+    as_json = _run(scenario.recent, "--json")
+    assert as_json.exit_code == 0, as_json.output
+    assert json.loads(as_json.output) == entries

@@ -23,6 +23,8 @@ final class StatusItemController: NSObject {
         var selectedDeviceUDID: String? = nil
         var canMutateDeviceState: Bool = true
         var stopAllSessions: Bool = false
+        var hasAttachedDevice: Bool = false
+        var includeUnattributedTraffic: Bool = false
     }
 
     private var content: Content
@@ -41,6 +43,7 @@ final class StatusItemController: NSObject {
     var onRelaunch: () -> Void = {}
     var onActivate: (String) -> Void = { _ in }
     var onClear: () -> Void = {}
+    var onToggleUnattributed: () -> Void = {}
 
     init(content: Content) {
         self.content = content
@@ -171,6 +174,11 @@ final class StatusItemController: NSObject {
                 }
             }
         }
+        if content.hasAttachedDevice {
+            let toggle = command(
+                "Include unattributed traffic", #selector(toggleUnattributed), enabled: !content.busy)
+            toggle.state = content.includeUnattributedTraffic ? .on : .off
+        }
         _ = command("Clear recent traffic", #selector(clear), enabled: !content.busy && !content.recent.isEmpty)
         menu.addItem(.separator())
         _ = command("Settings…", #selector(settings))
@@ -203,6 +211,10 @@ final class StatusItemController: NSObject {
 
     @objc private func clear() {
         onClear()
+    }
+
+    @objc private func toggleUnattributed() {
+        onToggleUnattributed()
     }
 
     @objc private func browse() {

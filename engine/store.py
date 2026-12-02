@@ -59,12 +59,17 @@ class UnknownScenario(LookupError):
 
 @dataclass
 class DeviceState:
-    """Per-simulator runtime state: which scenario it runs, and its own cursors/answer counters."""
+    """Per-simulator runtime state: which scenario it runs, and its own cursors/answer counters.
+
+    `attachment_id` is minted per attachment so an in-flight delay or patch started before detach
+    cannot apply after the same UDID is detached and reattached.
+    """
 
     udid: str
     name: str
     active_name: str = "default"
     runtime: dict[str, dict] = field(default_factory=dict)
+    attachment_id: str = field(default_factory=lambda: secrets.token_hex(8))
 
 
 def safe_component(name: object, kind: str = "name") -> str:

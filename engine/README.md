@@ -129,7 +129,9 @@ After `up`, **relaunch the simulator app** — URLSession caches the proxy confi
 or set `simBundleId` in the profile and Lyrebird relaunches it for you. `up --use NAME` selects the
 scenario and rewinds its sequences *before* that relaunch, and launches nothing at all if `NAME`
 does not exist, did not load whole, or the running proxy is too old to say which of the two it is:
-it says so, exits 1, and leaves the proxy running for you to `down`. `--no-relaunch` hands the
+it says so, unwinds what it set up (for a second-simulator attach, detaching only that simulator
+without touching siblings; if cleanup is reported incomplete, retry with
+`lyrebird down --simulator <udid>`), and exits 1. `--no-relaunch` hands the
 launch to the caller — a UI-test runner that starts the app itself — suppressing both the relaunch
 and the reminder to do one by hand; it cannot be combined with `--relaunch BUNDLE`.
 

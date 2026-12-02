@@ -716,3 +716,361 @@ def test_down_simulator_without_profile_sends_journal_owner_fingerprint(runner, 
     assert result.exit_code == 0, result.output
     assert seen == [("DELETE", f"http://127.0.0.1:{config.CONTROL_PORT}/__mock__/devices/PHONE-A", "deadbeef1234")]
     assert place.journal().devices == (sim_b,)
+
+
+def test_direct_api_attachment_is_visible_to_cli_teardown_and_preserves_sibling(profile, runner, monkeypatch):
+    """Finding #2: attach B via `POST /__mock__/devices` while A is running from CLI, then
+    `down --simulator A` keeps B's proxy, scenario and run ID alive; detaching B restores PAC."""
+    import asyncio
+    import json
+    import os
+    import threading
+    import urllib.request
+
+    from aiohttp import web
+
+    import api
+    import control
+    from cli_doubles import fake_simctl
+    from ownership import Simulator
+    from store import Store
+
+    (profile / "scenarios").mkdir(parents=True, exist_ok=True)
+    (profile / "scenarios" / "default.json").write_text(
+        json.dumps({"overrides": [{"id": "ovr_a", "mode": "replace", "status": 200, "match": {"path": "/a"}}]}),
+        encoding="utf-8",
+    )
+    (profile / "scenarios" / "checkout.json").write_text(
+        json.dumps({"overrides": [{"id": "ovr_b", "mode": "replace", "status": 503, "match": {"path": "/b"}}]}),
+        encoding="utf-8",
+    )
+
+    store = Store()
+    store.attach_device("PHONE-A", "iPhone A", "default")
+
+    async def meta():
+        return {
+            "proxyUp": True,
+            "intercepting": True,
+            "profileFingerprint": config.PROFILE_FINGERPRINT,
+            "pid": os.getpid(),
+        }
+
+    # Start a real control server on an ephemeral loopback port in a background thread.
+    ready = threading.Event()
+    port_box: dict[str, int] = {}
+    stop_loop: dict[str, tuple[asyncio.AbstractEventLoop, asyncio.Event]] = {}
+
+    def serve():
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+
+        async def main():
+            app = control.make_app(store, meta)
+            web_runner = web.AppRunner(app)
+            await web_runner.setup()
+            site = web.TCPSite(web_runner, "127.0.0.1", 0)
+            await site.start()
+            sock_port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+            port_box["port"] = sock_port
+            ev = asyncio.Event()
+            stop_loop["ctrl"] = (loop, ev)
+            ready.set()
+            await ev.wait()
+            await web_runner.cleanup()
+
+        loop.run_until_complete(main())
+        loop.close()
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    assert ready.wait(5.0)
+    port = port_box["port"]
+
+    try:
+        monkeypatch.setattr(config, "CONTROL_PORT", port)
+        monkeypatch.setattr(config, "CONTROL_ORIGIN", f"http://127.0.0.1:{port}")
+        monkeypatch.setattr(config, "CONTROL_HOST_HEADER", f"127.0.0.1:{port}")
+        monkeypatch.setattr(api, "CONTROL", f"http://127.0.0.1:{port}")
+
+        table = FakePsutil()
+        proxy = table.spawn_ref(port, pid=os.getpid())
+        sim_a = Simulator("PHONE-A", "iPhone A")
+        place = world(
+            monkeypatch,
+            record(proxy, devices=(sim_a,)),
+            services={"Wi-Fi": ("en0", ours(port))},
+            table=table,
+        )
+        # Restore the real HTTP opener so CLI calls hit our real control server.
+        monkeypatch.setattr(api, "_open", lambda req, timeout: api._OPENER.open(req, timeout=timeout))
+        fake_simctl(
+            monkeypatch,
+            [
+                {"udid": "PHONE-A", "name": "iPhone A", "state": "Booted"},
+                {"udid": "PHONE-B", "name": "iPhone B", "state": "Booted"},
+            ],
+        )
+
+        # Attach B directly through the documented POST /__mock__/devices endpoint.
+        attach_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/__mock__/devices",
+            data=json.dumps({"udid": "PHONE-B", "name": "iPhone B", "scenario": "checkout"}).encode(),
+            headers={
+                "Host": f"127.0.0.1:{port}",
+                "Content-Type": "application/json",
+                "X-Lyrebird-Profile": config.PROFILE_FINGERPRINT,
+            },
+            method="POST",
+        )
+        with api._OPENER.open(attach_req, timeout=3.0) as resp:
+            assert resp.status == 200
+
+        # Journal now records both A and B, and B has its own run ID.
+        assert {d.udid for d in place.journal().devices} == {"PHONE-A", "PHONE-B"}
+        b_run = store.reset_runtime("ovr_b", device="PHONE-B")["reset"]["ovr_b"]
+
+        # Detach A through the CLI (which holds the session lock while calling DELETE).
+        det_a = runner.invoke(cli.cli, ["down", "--simulator", "PHONE-A"])
+        assert det_a.exit_code == 0, det_a.output
+        assert table.alive(proxy.pid), "B's proxy must stay alive"
+        assert place.pac() == ours(port), "PAC must remain installed for B"
+        assert [d.udid for d in place.journal().devices] == ["PHONE-B"]
+        assert "PHONE-B" in store.devices
+        assert store.devices["PHONE-B"].active_name == "checkout"
+        assert store.answer_states(device="PHONE-B")[0]["runId"] == b_run
+
+        # Detach B: last simulator -> restores PAC and removes journal.
+        det_b = runner.invoke(cli.cli, ["down", "--simulator", "PHONE-B"])
+        assert det_b.exit_code == 0, det_b.output
+        assert place.pac() == ours_off(port)
+        assert place.journal() == Absent()
+    finally:
+        loop, ev = stop_loop["ctrl"]
+        loop.call_soon_threadsafe(ev.set)
+        thread.join(timeout=5.0)
+
+
+def test_down_simulator_restores_pac_when_recorded_proxy_is_proven_dead(runner, monkeypatch):
+    """Finding #4: when process identity proves the recorded proxy is gone, `down --simulator A`
+    restores the PAC and removes the journal instead of leaving B 'attached' to a dead port."""
+    from cli_doubles import fake_simctl
+    from ownership import Simulator
+
+    table = FakePsutil()
+    proxy = table.spawn_ref(config.CONTROL_PORT)
+    table.processes[proxy.pid].gone = True
+    sim_a = Simulator("PHONE-A", "iPhone A")
+    sim_b = Simulator("PHONE-B", "iPhone B")
+    place = world(
+        monkeypatch,
+        record(proxy, baseline=CORPORATE, devices=(sim_a, sim_b)),
+        services={"Wi-Fi": ("en0", ours())},
+        table=table,
+    )
+    fake_simctl(
+        monkeypatch,
+        [
+            {"udid": "PHONE-A", "name": "iPhone A", "state": "Booted"},
+            {"udid": "PHONE-B", "name": "iPhone B", "state": "Booted"},
+        ],
+    )
+
+    result = runner.invoke(cli.cli, ["down", "--simulator", "PHONE-A"])
+
+    assert result.exit_code == 0, result.output
+    assert place.pac() == CORPORATE
+    assert place.journal() == Absent()
+
+
+def test_down_simulator_over_dead_proxy_respects_foreign_pac_and_uncertain_identity(runner, monkeypatch):
+    """Finding #4 companion: a dead proxy still refuses to overwrite a hand-set foreign PAC, and
+    an uncertain process identity must NOT be treated as proven dead."""
+    import supervisor
+    from cli_doubles import fake_simctl
+    from ownership import Simulator
+
+    sim_a = Simulator("PHONE-A", "iPhone A")
+    sim_b = Simulator("PHONE-B", "iPhone B")
+    fake_simctl(
+        monkeypatch,
+        [
+            {"udid": "PHONE-A", "name": "iPhone A", "state": "Booted"},
+            {"udid": "PHONE-B", "name": "iPhone B", "state": "Booted"},
+        ],
+    )
+
+    # Dead proxy + hand-set FOREIGN PAC: never overwrites OTHER, keeps journal.
+    table_dead = FakePsutil()
+    proxy_dead = table_dead.spawn_ref(config.CONTROL_PORT)
+    table_dead.processes[proxy_dead.pid].gone = True
+    place_foreign = world(
+        monkeypatch,
+        record(proxy_dead, baseline=CORPORATE, devices=(sim_a, sim_b)),
+        services={"Wi-Fi": ("en0", OTHER)},
+        table=table_dead,
+    )
+    foreign_res = runner.invoke(cli.cli, ["down", "--simulator", "PHONE-A"])
+    assert foreign_res.exit_code == 1
+    assert place_foreign.pac() == OTHER
+    assert isinstance(place_foreign.journal(), SessionRecord)
+
+    # Uncertain identity (clock-stepped create_time): NOT proven dead -> detaches A only.
+    table_uncertain = FakePsutil()
+    proxy_unc = table_uncertain.spawn_ref(config.CONTROL_PORT)
+    table_uncertain.processes[proxy_unc.pid].create_time += 999.0
+    place_unc = world(
+        monkeypatch,
+        record(proxy_unc, devices=(sim_a, sim_b)),
+        services={"Wi-Fi": ("en0", ours())},
+        table=table_uncertain,
+    )
+    monkeypatch.setattr(supervisor, "_detach_on_proxy", lambda _u, _p, **_kw: (True, None))
+    unc_res = runner.invoke(cli.cli, ["down", "--simulator", "PHONE-A"])
+    assert unc_res.exit_code == 0, unc_res.output
+    assert place_unc.pac() == ours(), "must not tear down PAC when proxy liveness is uncertain"
+    assert place_unc.journal().devices == (sim_b,)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--simulator", "", "down"],
+        ["--simulator", "   ", "down"],
+        ["down", "--simulator", ""],
+        ["down", "--simulator", "   "],
+    ],
+)
+def test_empty_or_whitespace_simulator_selector_is_refused_before_mutation(runner, monkeypatch, argv):
+    """Finding #5: explicit empty or whitespace-only `--simulator` must fail with usage error 2
+    before touching the running session or PAC."""
+    from ownership import Simulator
+
+    table = FakePsutil()
+    proxy = table.spawn_ref(config.CONTROL_PORT)
+    sim_a = Simulator("PHONE-A", "iPhone A")
+    place = world(
+        monkeypatch,
+        record(proxy, devices=(sim_a,)),
+        services={"Wi-Fi": ("en0", ours())},
+        table=table,
+    )
+
+    result = runner.invoke(cli.cli, argv)
+
+    assert result.exit_code == 2, result.output
+    assert "--simulator needs a device UDID or name" in result.output
+    assert place.pac() == ours()
+    assert place.journal().devices == (sim_a,)
+    assert table.alive(proxy.pid)
+
+
+def test_bare_down_persists_reaped_shutdown_device_before_refusing(profile, runner, monkeypatch):
+    """Finding #7: when A and B are booted and C is shut down, bare `down` reaps C on the proxy
+    AND persists `(A, B)` to the journal before refusing, so `status --simulator A` still passes."""
+    import api
+    import supervisor
+    from cli_doubles import _health_payload, fake_simctl
+    from ownership import Simulator
+
+    table = FakePsutil()
+    proxy = table.spawn_ref(config.CONTROL_PORT)
+    sim_a = Simulator("PHONE-A", "iPhone A")
+    sim_b = Simulator("PHONE-B", "iPhone B")
+    sim_c = Simulator("PHONE-C", "iPhone C")
+    place = world(
+        monkeypatch,
+        record(proxy, devices=(sim_a, sim_b, sim_c)),
+        services={"Wi-Fi": ("en0", ours())},
+        table=table,
+    )
+    fake_simctl(
+        monkeypatch,
+        [
+            {"udid": "PHONE-A", "name": "iPhone A", "state": "Booted"},
+            {"udid": "PHONE-B", "name": "iPhone B", "state": "Booted"},
+            {"udid": "PHONE-C", "name": "iPhone C", "state": "Shutdown"},
+        ],
+    )
+    detached = []
+    monkeypatch.setattr(
+        supervisor,
+        "_detach_on_proxy",
+        lambda udid, _port, **_kw: (detached.append(udid) or True, None),
+    )
+
+    down_res = runner.invoke(cli.cli, ["down"])
+    assert down_res.exit_code == 1
+    assert detached == ["PHONE-C"]
+    assert place.journal().devices == (sim_a, sim_b), "reaped C must be dropped from journal too"
+
+    # Scoped status for A against proxy holding only A and B now succeeds.
+    health = _health_payload(
+        pid=proxy.pid,
+        devices={
+            "PHONE-A": {
+                "udid": "PHONE-A",
+                "name": "iPhone A",
+                "activeScenario": "default",
+                "overrideCount": 1,
+                "sequences": [],
+                "answers": [],
+            },
+            "PHONE-B": {
+                "udid": "PHONE-B",
+                "name": "iPhone B",
+                "activeScenario": "default",
+                "overrideCount": 1,
+                "sequences": [],
+                "answers": [],
+            },
+        },
+    )
+    monkeypatch.setattr(api, "_health", lambda *_a, **_kw: health)
+    status_res = runner.invoke(cli.cli, ["status", "--simulator", "PHONE-A", "--json"])
+    assert status_res.exit_code == 0, status_res.output
+
+
+def test_down_bounds_hung_simctl_boot_query_and_releases_session_lock(runner, monkeypatch):
+    """Finding #8: a hung `simctl list devices` query under the session lock must time out cleanly,
+    treat boot state as unknown (never reaping siblings), and release the session lock."""
+    import subprocess
+
+    import simulator as sim
+    import supervisor
+    from ownership import Simulator
+
+    table = FakePsutil()
+    proxy = table.spawn_ref(config.CONTROL_PORT)
+    sim_a = Simulator("PHONE-A", "iPhone A")
+    sim_b = Simulator("PHONE-B", "iPhone B")
+    place = world(
+        monkeypatch,
+        record(proxy, devices=(sim_a, sim_b)),
+        services={"Wi-Fi": ("en0", ours())},
+        table=table,
+    )
+
+    seen_timeouts = []
+
+    def hanging_run(args, *, timeout=None):
+        seen_timeouts.append(timeout)
+        raise subprocess.TimeoutExpired(args, timeout or 5.0)
+
+    monkeypatch.setattr(sim, "_run", hanging_run)
+    detached = []
+    monkeypatch.setattr(
+        supervisor,
+        "_detach_on_proxy",
+        lambda udid, _port, **_kw: (detached.append(udid) or True, None),
+    )
+
+    result = runner.invoke(cli.cli, ["down", "--simulator", "PHONE-A"])
+
+    assert result.exit_code == 0, result.output
+    assert seen_timeouts == [sim._BOOT_QUERY_TIMEOUT], "boot query must pass a finite timeout"
+    assert detached == ["PHONE-A"], "uncertain timeout must never reap sibling B"
+    assert place.journal().devices == (sim_b,)
+    # Session lock is released promptly after `down` finishes.
+    with place.session.locked(timeout=0.1):
+        pass

@@ -1311,3 +1311,73 @@ def test_failed_unattributed_http_request_is_recorded_in_recent(hosts, profile):
     assert entry["status"] == 0
     assert entry["simulator"] is None
     assert entry["unattributed"] == "not_attached_simulator"
+
+
+def test_pending_patch_is_skipped_when_same_udid_detaches_and_reattaches(hosts, profile):
+    """Finding #9 (patch): detaching SIM-A and reattaching the same UDID with an empty scenario
+    while upstream is in flight must not apply the old attachment's patch."""
+    scenario_file(
+        profile,
+        "default",
+        [{"id": "p", "mode": "patch", "match": {"path": "/api/item"}, "patch": {"injected": True}}],
+    )
+    scenario_file(profile, "empty", [])
+    subject = addon.Lyrebird(attributor=_StubAttributor("SIM-A"))
+    subject.store.attach_device("SIM-A", "iPhone A", "default")
+
+    flow = _flow(path="/api/item")
+    run_request(subject, flow)
+    subject.store.detach_device("SIM-A")
+    subject.store.attach_device("SIM-A", "iPhone A", "empty")
+
+    flow.response = tutils.tresp(headers=((b"content-type", b"application/json"),), content=b'{"real": true}')
+    subject.response(flow)
+
+    assert json.loads(flow.response.get_text()) == {"real": True}
+    entry = subject.store.recent_list()[0]
+    assert entry["matched"] is None
+    assert entry["patchSkipped"] == "detached"
+
+
+def test_delayed_request_passes_through_when_same_udid_detaches_and_reattaches(hosts, profile):
+    """Finding #9 (delay): detaching SIM-A and reattaching the same UDID while a delayed request
+    is sleeping must not serve from the new attachment."""
+    scenario_file(
+        profile,
+        "default",
+        [
+            {
+                "id": "slow",
+                "mode": "replace",
+                "status": 503,
+                "delayMs": 100,
+                "match": {"path": "/api/v1/orders/1"},
+                "body": {"stale": True},
+            }
+        ],
+    )
+    scenario_file(
+        profile,
+        "other",
+        [
+            {
+                "id": "fresh",
+                "mode": "replace",
+                "status": 201,
+                "match": {"path": "/api/v1/orders/1"},
+                "body": {"fresh": True},
+            }
+        ],
+    )
+    subject = addon.Lyrebird(attributor=_StubAttributor("SIM-A"))
+    subject.store.attach_device("SIM-A", "iPhone A", "default")
+
+    def detach_and_reattach():
+        subject.store.detach_device("SIM-A")
+        subject.store.attach_device("SIM-A", "iPhone A", "other")
+
+    flow = _mid_flight(subject, detach_and_reattach)
+
+    assert flow.response is None
+    assert flow.metadata["mock_simulator"] is None
+    assert flow.metadata["mock_unattributed"] == "detached"

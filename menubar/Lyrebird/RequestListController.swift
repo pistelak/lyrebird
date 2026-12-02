@@ -60,13 +60,25 @@ final class RequestListController: NSViewController {
 
     var onActivate: () -> Void = {}
 
+    var onToggleUnattributed: () -> Void = {}
+
     private lazy var activate = ActionButton("Activate") { [weak self] in self?.onActivate() }
 
     private lazy var clear = ActionButton("Clear") { [weak self] in self?.onClear() }
 
+    private lazy var unattributedToggle: NSButton = {
+        let button = NSButton(
+            checkboxWithTitle: "Unattributed", target: self, action: #selector(toggleUnattributed(_:)))
+        button.controlSize = .small
+        button.font = NSFont.systemFont(ofSize: 11)
+        button.toolTip = "Show unattributed traffic (Mac tools and unattached simulators) alongside this simulator"
+        button.setAccessibilityIdentifier("include-unattributed")
+        return button
+    }()
+
     override func loadView() {
         view = BrowserSurface(BrowserAppearance.pane)
-        let header = NSStackView(views: [heading, activate, clear])
+        let header = NSStackView(views: [heading, unattributedToggle, activate, clear])
         header.orientation = .horizontal
         header.spacing = 8
         header.translatesAutoresizingMaskIntoConstraints = false
@@ -106,6 +118,10 @@ final class RequestListController: NSViewController {
         NativeStyle.toolbarSeparator(in: view)
     }
 
+    @objc private func toggleUnattributed(_ sender: NSButton) {
+        onToggleUnattributed()
+    }
+
     override func viewDidLayout() {
         super.viewDidLayout()
         let width = scrollView.contentSize.width
@@ -129,8 +145,15 @@ final class RequestListController: NSViewController {
         activate.isEnabled =
             !content.busy && content.canMutateDeviceState && state.scenario != content.scenarios?.active
             && content.scenarios?.scenarios.contains(where: { $0.name == state.scenario }) == true
+        unattributedToggle.isHidden = !state.showsRecent || !content.hasAttachedDevice
+        unattributedToggle.state = content.includeUnattributedTraffic ? .on : .off
+        unattributedToggle.isEnabled = !content.busy
         clear.isHidden = !state.showsRecent
         clear.isEnabled = !content.busy && !content.recent.isEmpty
+        clear.toolTip =
+            content.hasAttachedDevice
+            ? "Clear recent traffic for the selected simulator"
+            : "Clear recent traffic"
         var next: [Row] = []
         if let failure = RuleFormatting.actionFailure(content.lastError) {
             appendNote("error", failure, error: true, to: &next)

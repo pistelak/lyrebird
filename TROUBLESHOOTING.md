@@ -18,8 +18,8 @@ these belong to is [AGENTS.md](AGENTS.md).
 | A sequence is one step ahead | Something else called the endpoint. Narrow `match`, or use `advanceOn` |
 | `up` fails on CA | No booted simulator, or the one named cannot trust a CA. Boot a usable iOS simulator and name it |
 | `up` says N simulators are booted | Name the one you drive: `--simulator <udid>` (it lists them) |
-| `up` says the default route moved | The Mac changed network service (Wi-Fi to Ethernet, say) under a live session. `lyrebird down && lyrebird up` — the old service gets its settings back before the new one is taken |
-| The app rejects Lyrebird's certificate | The CA is on another device. `lyrebird down && lyrebird up --simulator <udid>` for the one under test |
+| `up` says the default route moved | The Mac changed network service (Wi-Fi to Ethernet, say) under a live session. `lyrebird down --all && lyrebird up` (or `lyrebird down && lyrebird up` for a single simulator) — the old service gets its settings back before the new one is taken |
+| The app rejects Lyrebird's certificate | The CA is not trusted in this simulator yet. On the same profile, run `lyrebird --profile PATH up --simulator <udid>` to trust the CA and attach it without disturbing sibling simulators |
 | The app came back without the mock after a relaunch | It was relaunched on another device. `lyrebird relaunch` uses the one `up` recorded |
 | 421 / 415 from the API | Missing `Host: 127.0.0.1:8088` or `Content-Type: application/json` — or just use the CLI |
 | 409 `profile_mismatch` | Another profile's proxy holds the port. `lyrebird down` first, or pass the `--profile` that is running |
@@ -43,7 +43,7 @@ these belong to is [AGENTS.md](AGENTS.md).
 | `scenario rm` | Delete the file, then `scenario reload` (naming a survivor with `--use` if it was the active one) |
 | `scenario list` | `status --json` lists the names; the menu-bar app shows them by folder |
 | `override add` / `override clear` | Edit the file, then `scenario reload` |
-| `trust-ca` on its own | `up --simulator X`; for another device, `down && up --simulator Y` |
+| `trust-ca` on its own | `up --simulator X`; to add another simulator on the same profile without disturbing `X`, run `up --simulator Y` |
 | `untrust-ca` | `xcrun simctl keychain <udid> reset` clears the certificates added to that simulator |
 | `logs` | The proxy log is `~/Library/Logs/Lyrebird/<profileFingerprint>.log` (the fingerprint is in `status --json`); `up` prints its last lines when the proxy fails to start |
 | `recent --limit` | `recent --json \| jq` |
@@ -128,8 +128,8 @@ anyway, and knowing them saves guessing. Every one of them ends at the same comm
 | A foreign write landing between two commands of one recipe | Same: the window is one command wide and nothing can see into it |
 | Another login account's session — the journal and its lock are per user | Run `lyrebird down` as that user |
 | A system clock step of a second or more makes a live process unidentifiable | `down` restores the settings and refuses to signal the proxy; `kill -9 <pid>`, then `lyrebird down` |
-| A second `up` while a session exists is refused, even for the same profile | `lyrebird use NAME && lyrebird relaunch`, or `lyrebird down` first |
-| The Mac's default route moves to another service mid-session (hot migration) | `lyrebird down && lyrebird up` |
+| A second `up` while a session exists | On the **same profile** with a different simulator `Y`, `up --simulator Y` attaches `Y` without disturbing `X`; if `Y` fails to attach and reports incomplete cleanup, run `lyrebird down --simulator Y`. On the *same* simulator `X`, use `lyrebird --simulator X use NAME && lyrebird --simulator X relaunch`. On a *different* profile, wait for it or stop it with `lyrebird down --all` |
+| The Mac's default route moves to another service mid-session (hot migration) | `lyrebird down --all && lyrebird up` (or `lyrebird down && lyrebird up` for one simulator) |
 | A network service deleted and recreated on the same device is treated as the same service | Nothing to do; the PAC is restored to the device that carries it |
 | `kill -9` of the proxy, or a proxy that dies on its own — nothing restores the settings | `lyrebird down` |
 | Power loss inside the window between the journal write and the PAC write | `lyrebird down`; if the journal did not survive, the two `networksetup` lines above |

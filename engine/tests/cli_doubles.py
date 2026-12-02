@@ -441,6 +441,7 @@ def _health_payload(**extra):
         "simBundleId": None,
         "proxyPort": 8080,
         "profileFingerprint": config.PROFILE_FINGERPRINT,
+        "hostsFingerprint": config.hosts_fingerprint(),
         "sequences": [],
         "answers": [],
         **extra,
@@ -559,7 +560,7 @@ def fake_simctl(monkeypatch, devices, *, keychain_status=0, launch_status=0):
     """
     calls = []
 
-    def run(args):
+    def run(args, *, timeout=None):
         assert args[0] == "xcrun", f"unexpected shell-out in a simctl test: {args}"
         calls.append(args)
         if "list" in args:
@@ -802,7 +803,17 @@ def _fake_proxy(
         "devices": [],
     }
 
-    def control(path, method="GET", payload=None, timeout=3.0, *, device=None, port=None, unproven_exit=1):
+    def control(
+        path,
+        method="GET",
+        payload=None,
+        timeout=3.0,
+        *,
+        device=None,
+        port=None,
+        unproven_exit=1,
+        journal_managed=False,
+    ):
         if (path, method) == ("/__mock__/devices", "POST"):
             target = (payload or {}).get("scenario") or "default"
             state["events"].append(("activate", target))

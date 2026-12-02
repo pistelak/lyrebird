@@ -79,6 +79,9 @@ final class AppModel {
     /// The attached simulator currently inspected and controlled by the menu and browser window.
     /// Nil falls back to the first attached device (or unscoped on older engines with no `devices`).
     private(set) var selectedDeviceUDID: String?
+    /// When true while a simulator is attached, recent traffic fetches unscoped and includes
+    /// unattributed rows alongside the selected simulator's rows. Clear remains device-scoped.
+    private(set) var includeUnattributedTraffic = false
 
     /// Bumped when the window stops wanting the rules it asked for — it closed, or moved to another
     /// scenario — so that a read in flight cannot commit one scenario's rules under another's name.
@@ -355,6 +358,7 @@ final class AppModel {
         let rulesRun = rulesGeneration
         let browsing = browsedScenario
         let previousDevice = selectedDeviceUDID
+        let showUnattributed = includeUnattributedTraffic
         let settings = Self.currentSettings
         let client: MockClient
         do {
@@ -395,7 +399,18 @@ final class AppModel {
             var scoped = client
             scoped.device = resolvedDevice
             scenariosRead = await scoped.scenarios()
-            recentRead = await scoped.recent()
+            if showUnattributed, let resolvedDevice {
+                var unscoped = client
+                unscoped.device = nil
+                switch await unscoped.recent() {
+                case .ok(let entries):
+                    recentRead = .ok(entries.filter { $0.simulator == resolvedDevice || $0.isUnattributed })
+                case .unavailable(let reason):
+                    recentRead = .unavailable(reason)
+                }
+            } else {
+                recentRead = await scoped.recent()
+            }
             if rulesWindowOpen { rulesRead = await scoped.rules(scenario: effectiveBrowsing) }
         } else if Self.isStopped(read) {
             shouldUpdateDevice = true
@@ -613,6 +628,12 @@ final class AppModel {
         case .intercepting, .pacDisabled, .pacUnobserved: return health?.simBundleId
         case .down, .foreignProfile, .unreadable, .profileUnknown: return nil
         }
+    }
+
+    func setIncludeUnattributedTraffic(_ enabled: Bool) async {
+        guard enabled != includeUnattributedTraffic else { return }
+        includeUnattributedTraffic = enabled
+        await refresh()
     }
 
     func selectDevice(_ udid: String) async {

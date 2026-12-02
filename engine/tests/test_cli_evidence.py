@@ -693,3 +693,147 @@ def test_prove_exits_3_on_truncated_reset_response(profile, runner, monkeypatch)
     res = runner.invoke(cli.cli, ["prove", "ovr_a", "--", "true"])
     assert res.exit_code == 3
     assert "the action did not run" in res.output
+
+
+def test_scoped_commands_refuse_legacy_proxy_before_any_side_effect(profile, runner, monkeypatch, tmp_path):
+    """Finding #1: a legacy proxy omits `devices` from `/health` and ignores `X-Lyrebird-Device`.
+    Scoped `use`, `reset`, and `prove` (via `--simulator` or `LYREBIRD_SIMULATOR`) must refuse
+    before mutating global state or running `prove`'s action; unscoped legacy use still works."""
+    import json
+    import urllib.parse
+
+    state = {"active": "default", "run_id": "run-orig", "mutations": []}
+
+    class _Resp:
+        def __init__(self, body):
+            self._body = json.dumps(body).encode()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def read(self):
+            return self._body
+
+    def legacy_open(req, timeout=3.0):
+        path = urllib.parse.urlsplit(req.full_url).path
+        method = req.get_method()
+        # Same-profile legacy proxy: reports profileFingerprint, omits `devices`, ignores X-Lyrebird-Device.
+        if path == "/__mock__/health":
+            return _Resp(
+                {
+                    "ok": True,
+                    "pid": 1,
+                    "profileFingerprint": config.PROFILE_FINGERPRINT,
+                    "activeScenario": state["active"],
+                    "overrideCount": 1,
+                    "scenarios": ["default", "outage"],
+                    "sequences": [],
+                    "answers": [{"id": "ovr_a", "active": True, "count": 0, "runId": state["run_id"]}],
+                }
+            )
+        if path == "/__mock__/scenarios/active" and method == "PUT":
+            body = json.loads(req.data.decode())
+            state["mutations"].append(("use", body["name"]))
+            state["active"] = body["name"]
+            return _Resp({"active": state["active"]})
+        if path == "/__mock__/reset" and method == "POST":
+            state["mutations"].append(("reset",))
+            state["run_id"] = "run-new"
+            return _Resp({"scenario": state["active"], "reset": {"ovr_a": state["run_id"]}})
+        raise AssertionError(f"unexpected legacy request: {method} {path}")
+
+    monkeypatch.setattr(api, "_open", legacy_open)
+    marker = tmp_path / "action-ran"
+
+    # Explicit `--simulator` on `use`, `reset`, `prove`
+    res_use = runner.invoke(cli.cli, ["use", "outage", "--simulator", "SIM-A"])
+    assert res_use.exit_code == 1
+    assert "does not support per-simulator state" in res_use.output
+
+    res_reset = runner.invoke(cli.cli, ["reset", "ovr_a", "--simulator", "SIM-A"])
+    assert res_reset.exit_code == 1
+    assert "does not support per-simulator state" in res_reset.output
+
+    res_prove = runner.invoke(
+        cli.cli,
+        ["prove", "ovr_a", "--simulator", "SIM-A", "--", "touch", str(marker)],
+    )
+    assert res_prove.exit_code == 3
+    assert not marker.exists(), "prove must not execute its action against a legacy proxy"
+
+    # Also rejected via `LYREBIRD_SIMULATOR`
+    monkeypatch.setenv("LYREBIRD_SIMULATOR", "SIM-A")
+    config.configure(str(profile))
+    res_env_use = runner.invoke(cli.cli, ["use", "outage"])
+    assert res_env_use.exit_code == 1
+    res_env_prove = runner.invoke(cli.cli, ["prove", "ovr_a", "--", "touch", str(marker)])
+    assert res_env_prove.exit_code == 3
+    assert not marker.exists()
+
+    assert state["active"] == "default"
+    assert state["run_id"] == "run-orig"
+    assert state["mutations"] == []
+
+    # Unscoped legacy use still succeeds.
+    monkeypatch.delenv("LYREBIRD_SIMULATOR")
+    config.configure(str(profile))
+    res_unscoped = runner.invoke(cli.cli, ["use", "outage"])
+    assert res_unscoped.exit_code == 0, res_unscoped.output
+    assert state["active"] == "outage"
+
+
+def test_assert_answered_pins_udid_across_polls_when_selected_by_name(profile, runner, monkeypatch):
+    """Finding #6: `assert-answered --simulator Phone --timeout N` without `--run` must pin the
+    UDID resolved on poll 1 so a second device inheriting the name 'Phone' cannot satisfy it."""
+    import evidence
+
+    polls = [
+        _health_payload(
+            activeScenario=None,
+            answers=None,
+            sequences=None,
+            devices={
+                "SIM-A": {
+                    "udid": "SIM-A",
+                    "name": "Phone",
+                    "activeScenario": "default",
+                    "overrideCount": 1,
+                    "sequences": [],
+                    "answers": [{"id": "ovr_a", "active": True, "count": 0, "runId": "r-a"}],
+                }
+            },
+        ),
+        _health_payload(
+            activeScenario=None,
+            answers=None,
+            sequences=None,
+            devices={
+                "SIM-B": {
+                    "udid": "SIM-B",
+                    "name": "Phone",
+                    "activeScenario": "default",
+                    "overrideCount": 1,
+                    "sequences": [],
+                    "answers": [{"id": "ovr_a", "active": True, "count": 1, "runId": "r-b"}],
+                }
+            },
+        ),
+    ]
+    seen = {"i": 0}
+
+    def next_health(**_kw):
+        idx = min(seen["i"], len(polls) - 1)
+        seen["i"] += 1
+        return polls[idx]
+
+    monkeypatch.setattr(api, "_health", next_health)
+    monkeypatch.setattr(evidence.time, "sleep", lambda _s: None)
+
+    result = runner.invoke(cli.cli, ["assert-answered", "ovr_a", "--simulator", "Phone", "--timeout", "5"])
+
+    assert result.exit_code == 1
+    assert "SIM-A" in result.output
+    assert "not attached" in result.output

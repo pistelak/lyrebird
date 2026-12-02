@@ -8,6 +8,8 @@ extension BrowserContent {
             recentRead: model.recentRead, recentPlaceholder: model.recentPlaceholder,
             scenarios: model.scenarios, busy: model.busy, lastError: model.lastError,
             canMutateDeviceState: model.canMutateDeviceState,
+            hasAttachedDevice: model.selectedDevice != nil,
+            includeUnattributedTraffic: model.includeUnattributedTraffic,
             previewRead: model.previewRead)
     }
 
@@ -45,7 +47,9 @@ extension StatusItemController.Content {
             recent: model.recent, recentPlaceholder: model.recentPlaceholder,
             devices: model.attachedDevices, selectedDeviceUDID: model.selectedDevice?.udid,
             canMutateDeviceState: model.canMutateDeviceState,
-            stopAllSessions: model.healthHasMultipleDevices)
+            stopAllSessions: model.healthHasMultipleDevices,
+            hasAttachedDevice: model.selectedDevice != nil,
+            includeUnattributedTraffic: model.includeUnattributedTraffic)
     }
 }
 
@@ -55,6 +59,7 @@ extension StatusItemController {
         onToggle = { Task { await model.toggle() } }
         onDetachDevice = { udid in Task { await model.detachDevice(udid) } }
         onSelectDevice = { udid in Task { await model.selectDevice(udid) } }
+        onToggleUnattributed = { Task { await model.setIncludeUnattributedTraffic(!model.includeUnattributedTraffic) } }
         onRelaunch = { Task { await model.relaunchApp() } }
         onActivate = { name in Task { await model.activate(name) } }
         onClear = { Task { await model.clearRecent() } }

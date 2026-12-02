@@ -138,33 +138,43 @@ private enum MultiSimFixture {
         }
         """
 
-    /// Mirrors the exact JSON emitted by `engine/addon.py` (`tls_clienthello` + `_record`).
-    static let engineRecentWithUnattributed = """
+    /// Mirrors the exact JSON emitted by `engine/addon.py` (`tls_clienthello` + `_record`),
+    /// containing entries for SIM-A, SIM-B, and an unattributed host CONNECT.
+    static func allEngineRecentEntries() -> [[String: Any]] {
         [
-          {
-            "id": "u1",
-            "time": "2026-01-01T12:00:00+00:00",
-            "method": "CONNECT",
-            "host": "api.example.com",
-            "path": "",
-            "status": 0,
-            "matched": null,
-            "simulator": null,
-            "unattributed": "not_attached_simulator"
-          },
-          {
-            "id": "u2",
-            "time": "2026-01-01T12:00:01+00:00",
-            "method": "GET",
-            "host": "api.example.com",
-            "path": "/api/ping",
-            "status": 200,
-            "matched": null,
-            "simulator": null,
-            "unattributed": "detached"
-          }
+            [
+                "id": "1",
+                "time": "2026-01-01T12:00:00+00:00",
+                "method": "GET",
+                "host": "api.example.com",
+                "path": "/api/home",
+                "status": 200,
+                "matched": "ovr_a",
+                "simulator": "SIM-A",
+            ],
+            [
+                "id": "2",
+                "time": "2026-01-01T12:00:01+00:00",
+                "method": "POST",
+                "host": "api.example.com",
+                "path": "/api/checkout",
+                "status": 503,
+                "matched": "ovr_b",
+                "simulator": "SIM-B",
+            ],
+            [
+                "id": "u1",
+                "time": "2026-01-01T12:00:02+00:00",
+                "method": "CONNECT",
+                "host": "api.example.com",
+                "path": "",
+                "status": 0,
+                "matched": NSNull(),
+                "simulator": NSNull(),
+                "unattributed": "not_attached_simulator",
+            ],
         ]
-        """
+    }
 
     static func scenariosJSON(active: String?) -> String {
         let activeLiteral = active.map { "\"\($0)\"" } ?? "null"
@@ -180,7 +190,7 @@ private enum MultiSimFixture {
     }
 
     static func serve(
-        _ request: URLRequest, healthBody: String = twoDevicesHealth, recentBody: String? = nil
+        _ request: URLRequest, healthBody: String = twoDevicesHealth
     ) -> (HTTPURLResponse, Data) {
         let path = request.url?.path ?? ""
         let device = request.value(forHTTPHeaderField: MockClient.deviceHeader)
@@ -191,16 +201,21 @@ private enum MultiSimFixture {
             let active = device == "SIM-B" ? "checkout" : (device == "SIM-A" ? "default" : nil)
             return (Stub.response(request, 200), Data(scenariosJSON(active: active).utf8))
         case "/__mock__/recent":
-            if let recentBody {
-                return (Stub.response(request, 200), Data(recentBody.utf8))
+            if request.httpMethod == "DELETE" {
+                return (Stub.response(request, 200), Data(#"{"ok":true}"#.utf8))
             }
-            let entry: String
-            if device == "SIM-B" {
-                entry = #"[{"id":"2","method":"POST","path":"/api/checkout","status":503,"simulator":"SIM-B"}]"#
+            // Match `engine/store.py` `recent_list(device)`: scoped requests return ONLY rows
+            // whose `simulator` equals the header (filtering out unattributed rows); unscoped
+            // requests return all rows including unattributed ones.
+            let entries = allEngineRecentEntries()
+            let filtered: [[String: Any]]
+            if let device {
+                filtered = entries.filter { ($0["simulator"] as? String) == device }
             } else {
-                entry = #"[{"id":"1","method":"GET","path":"/api/home","status":200,"simulator":"SIM-A"}]"#
+                filtered = entries
             }
-            return (Stub.response(request, 200), Data(entry.utf8))
+            let data = (try? JSONSerialization.data(withJSONObject: filtered)) ?? Data("[]".utf8)
+            return (Stub.response(request, 200), data)
         case "/__mock__/rules":
             let scenario =
                 URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?
@@ -643,16 +658,28 @@ extension AppTests {
         }
 
         @Test
-        func engineShapedUnattributedRecentTrafficDecodesAndLabelsAcrossUI() async throws {
+        func engineShapedUnattributedRecentTrafficCanBeViewedWhileAttachedAndKeepsClearDeviceScoped() async throws {
             try await withAppTestEnvironment {
-                StubURLProtocol.install { request in
-                    MultiSimFixture.serve(request, recentBody: MultiSimFixture.engineRecentWithUnattributed)
-                }
+                StubURLProtocol.install { request in MultiSimFixture.serve(request) }
                 let model = makeModel(expecting: MultiSimFixture.fingerprint)
                 await model.refresh()
 
-                #expect(model.recent.count == 2)
-                let connectEntry = try #require(model.recent.first)
+                // Default scoped view honors the real engine filter: SIM-A sees only SIM-A's row.
+                #expect(model.selectedDevice?.udid == "SIM-A")
+                #expect(model.recent.map(\.id) == ["1"])
+
+                // Toggling unattributed traffic on fetches unscoped `/__mock__/recent` and surfaces
+                // the unattributed CONNECT alongside SIM-A without leaking SIM-B's traffic.
+                StubURLProtocol.install { request in MultiSimFixture.serve(request) }
+                await model.setIncludeUnattributedTraffic(true)
+                let recentGet = try #require(
+                    StubURLProtocol.requests.first {
+                        $0.url?.path == "/__mock__/recent" && $0.httpMethod == "GET"
+                    })
+                #expect(recentGet.value(forHTTPHeaderField: MockClient.deviceHeader) == nil)
+                #expect(model.recent.map(\.id) == ["1", "u1"])
+
+                let connectEntry = try #require(model.recent.first { $0.id == "u1" })
                 #expect(connectEntry.unattributed == "not_attached_simulator")
                 #expect(connectEntry.displayPath == "api.example.com")
 
@@ -673,10 +700,22 @@ extension AppTests {
                 let delegate = try #require(menuController.menu.delegate)
                 menuController.menu.removeAllItems()
                 delegate.menuWillOpen?(menuController.menu)
+                let toggleItem = try #require(
+                    menuController.menu.items.first { $0.title == "Include unattributed traffic" })
+                #expect(toggleItem.state == .on)
                 let connectRow = try #require(
                     menuController.menu.items.first { $0.title.contains("api.example.com") })
                 #expect(connectRow.title.contains("unattributed"))
                 #expect(connectRow.toolTip?.contains("not_attached_simulator") == true)
+
+                // Clear while viewing unattributed traffic MUST remain scoped to SIM-A.
+                StubURLProtocol.install { request in MultiSimFixture.serve(request) }
+                await model.clearRecent()
+                let deleteRequest = try #require(
+                    StubURLProtocol.requests.first {
+                        $0.url?.path == "/__mock__/recent" && $0.httpMethod == "DELETE"
+                    })
+                #expect(deleteRequest.value(forHTTPHeaderField: MockClient.deviceHeader) == "SIM-A")
             }
         }
     }

@@ -18,8 +18,13 @@ from ownership import Simulator
 # MARK: - Small helpers
 
 
-def _run(args: list[str]) -> subprocess.CompletedProcess:
-    return subprocess.run(args, check=False, capture_output=True, text=True)
+# Bound boot-state queries made under the session lock so a hung CoreSimulator daemon cannot hold
+# recovery (`lyrebird down`) indefinitely.
+_BOOT_QUERY_TIMEOUT = 5.0
+
+
+def _run(args: list[str], *, timeout: float | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(args, check=False, capture_output=True, text=True, timeout=timeout)
 
 
 def _ca_cert() -> Path:
@@ -42,7 +47,7 @@ def _first_line(result: subprocess.CompletedProcess, fallback: str) -> str:
     return text.splitlines()[0] if text else fallback
 
 
-def _simctl_devices() -> list[dict]:
+def _simctl_devices(*, timeout: float | None = None) -> list[dict]:
     """Every device `simctl list devices` reports, flattened across runtimes.
 
     Raises rather than returning `[]` when simctl could not be asked. "There are no simulators"
@@ -55,7 +60,9 @@ def _simctl_devices() -> list[dict]:
     args = ["xcrun", "simctl", "list", "devices", "--json"]
     printable = " ".join(args)
     try:
-        result = _run(args)
+        result = _run(args) if timeout is None else _run(args, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise SimulatorError(f"`{printable}` did not finish within {timeout:g}s") from None
     except OSError as error:
         raise SimulatorError(f"could not run `{printable}`: {error} — is Xcode installed?") from None
     # One refusal for everything short of a readable listing, carrying what the command said on
@@ -175,14 +182,16 @@ def _relaunch(bundle_id: str, simulator: Simulator) -> tuple[bool, str]:
     return False, raw.splitlines()[0]
 
 
-def booted_udids() -> set[str] | None:
-    """The set of currently booted simulator UDIDs, or None when `simctl` could not be read.
+def booted_udids(*, timeout: float | None = None) -> set[str] | None:
+    """The set of currently booted simulator UDIDs, or None when `simctl` could not be read or
+    timed out.
 
-    Returns None rather than `set()` on error: an unread listing must never look like every
-    simulator was shut down (which would make `down` reap live attachments).
+    Returns None rather than `set()` on error or timeout: an unread listing must never look like
+    every simulator was shut down (which would make `down` reap live attachments).
     """
+    limit = _BOOT_QUERY_TIMEOUT if timeout is None else timeout
     try:
-        devices = _simctl_devices()
+        devices = _simctl_devices(timeout=limit)
     except SimulatorError:
         return None
     return {str(d["udid"]) for d in devices if d.get("state") == "Booted" and d.get("udid")}

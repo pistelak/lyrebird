@@ -55,7 +55,10 @@ def cli(profile: str | None, simulator: str | None) -> None:
         # argument parser is what made an in-process test leak its profile into the next one.
         config.configure(profile)
     if simulator is not None:
-        config.SIMULATOR = simulator.strip() or None
+        stripped = simulator.strip()
+        if not stripped:
+            raise click.UsageError("--simulator needs a device UDID or name.")
+        config.SIMULATOR = stripped
         config.SIMULATOR_FROM_FLAG = True
     else:
         config.SIMULATOR_FROM_FLAG = False

@@ -295,6 +295,7 @@ def _detach_on_proxy(udid: str, port: int, *, profile_fingerprint: str | None = 
             port=port,
             method="DELETE",
             profile_fingerprint=profile_fingerprint,
+            journal_managed=True,
         )
         with api._open(req, 2.0):
             return True, None
@@ -346,6 +347,7 @@ def _attach_device_on_proxy(
             "POST",
             {"udid": simulator.udid, "name": simulator.name, "scenario": target},
             port=port,
+            journal_managed=True,
         )
     except SystemExit:
         if use_name is not None:
@@ -359,6 +361,64 @@ def _attach_device_on_proxy(
         active = result.get("activeScenario", target) if isinstance(result, dict) else target
         click.echo(f"active: {active}")
     return None
+
+
+def _rollback_attach(
+    sess: session.Session,
+    journal: SessionRecord,
+    simulator: sim.Simulator,
+    port: int,
+    *,
+    attach_attempted: bool,
+    journal_updated: bool,
+) -> None:
+    """Undo a failed second-device attach without stranding a device the proxy may still hold.
+
+    Only reverts the journal when the proxy confirms the device is detached (2xx or 404). When
+    cleanup cannot be confirmed — whether `POST /__mock__/devices` succeeded or its response was
+    lost in transit — the simulator is kept in the journal so a later `down --simulator <udid>`
+    can complete cleanup without disturbing sibling simulators.
+    """
+    if not attach_attempted:
+        return
+    detached, reason = _detach_on_proxy(
+        simulator.udid,
+        port,
+        profile_fingerprint=journal.owner.profile_fingerprint,
+    )
+    if detached:
+        if journal_updated:
+            try:
+                sess.write(journal)
+            except OSError as error:
+                _red(f"could not restore the previous session journal ({error})")
+        return
+
+    recorded = journal.with_device(ownership.Simulator(simulator.udid, simulator.name))
+    if not journal_updated:
+        try:
+            sess.write(recorded)
+        except OSError as error:
+            _red(
+                f"incomplete cleanup: could not detach {simulator} on the proxy ({reason}), and could not "
+                f"record it in the session journal ({error}) — retry with `lyrebird down --simulator {simulator.udid}`"
+            )
+            return
+    _red(
+        f"incomplete cleanup: could not detach {simulator} on the proxy ({reason}) — "
+        f"kept in the session journal; retry with `lyrebird down --simulator {simulator.udid}`"
+    )
+
+
+def _merged_devices(journal: SessionRecord, live: tuple[ownership.Simulator, ...] | None) -> SessionRecord:
+    """Combine journalled devices with any additional live attachments (e.g. direct API POSTs)."""
+    if not live:
+        return journal
+    merged = journal
+    for device in live:
+        if not merged.has_device(device.udid):
+            merged = merged.with_device(device)
+    return merged
 
 
 def _attach_locked(
@@ -387,6 +447,14 @@ def _attach_locked(
         raise SystemExit(
             f"{ui.RED}✗ the proxy on port {port} runs profile "
             f"{health.get('profileFingerprint') or 'none reported'}, not {journal.owner.profile_fingerprint}{ui.R}"
+        )
+    running_hosts = health.get("hostsFingerprint")
+    if running_hosts is not None and running_hosts != config.hosts_fingerprint():
+        raise SystemExit(
+            f"{ui.RED}✗ profile hosts in {config.PROFILE_FILE} changed since the running proxy started — "
+            f"its PAC still serves the startup host list.{ui.R}\n"
+            f"   existing simulators keep their routing; restart the session (`lyrebird down --all && lyrebird up`) "
+            f"when ready to apply the new hosts."
         )
     try:
         service_name = netproxy.resolve(journal.service)
@@ -418,7 +486,7 @@ def _attach_locked(
             f"pick another simulator with `--simulator <udid>`{ui.R}"
         )
 
-    # Validate `--use` before trusting the CA or mutating anything on the proxy.
+    # Validate `--use` (both existence and load-whole) before trusting the CA or mutating the proxy.
     if use_name is not None:
         problems = _load_problems_for(health, use_name)
         if problems is None:
@@ -437,11 +505,32 @@ def _attach_locked(
                 f"`lyrebird scenario reload` or `lyrebird down --all && lyrebird up --use {use_name}`."
             )
             raise SystemExit(1)
+        known_scenarios = health.get("scenarios")
+        if isinstance(known_scenarios, list) and use_name not in known_scenarios:
+            listing = (
+                f"\n   scenarios in this profile: {', '.join(str(scenario) for scenario in known_scenarios)}"
+                if known_scenarios
+                else ""
+            )
+            click.echo(
+                f"{ui.RED}✗ no scenario named '{use_name}' in this profile — "
+                f"the CA was NOT trusted and the app was NOT relaunched.{ui.R}{listing}"
+            )
+            raise SystemExit(1)
 
     ca_ok, message = sim.trust_ca_in_sim(simulator)
     click.echo(f"{'✓' if ca_ok else '✗'} CA: {message}")
     if not ca_ok:
         raise SystemExit(1)
+
+    base_journal = _merged_devices(
+        journal,
+        tuple(
+            ownership.Simulator(udid, str(info.get("name") or udid))
+            for udid, info in live_devices.items()
+            if isinstance(udid, str) and udid and isinstance(info, dict)
+        ),
+    )
 
     failures: list[str] = []
     # Set *before* POST /__mock__/devices: if the proxy mutates `Store.devices` and the HTTP
@@ -455,7 +544,7 @@ def _attach_locked(
         if refused:
             raise _Unwind(refused)
 
-        updated = journal.with_device(ownership.Simulator(simulator.udid, simulator.name))
+        updated = base_journal.with_device(ownership.Simulator(simulator.udid, simulator.name))
         try:
             sess.write(updated)
         except OSError as error:
@@ -466,31 +555,36 @@ def _attach_locked(
         _final_look(updated, health, failures, attached_device=simulator, selected_scenario=use_name or "default")
     except _Unwind as unwound:
         _red(unwound.reason)
-        if attach_attempted:
-            _best_effort_detach(simulator.udid, port)
-        if journal_updated:
-            try:
-                sess.write(journal)
-            except OSError as error:
-                _red(f"could not restore the previous session journal ({error})")
+        _rollback_attach(
+            sess,
+            base_journal,
+            simulator,
+            port,
+            attach_attempted=attach_attempted,
+            journal_updated=journal_updated,
+        )
         raise SystemExit(1) from None
     except BaseException:
         _red(f"attach of {simulator} did not finish; detaching it while keeping the rest of the session")
-        if attach_attempted:
-            _best_effort_detach(simulator.udid, port)
-        if journal_updated:
-            try:
-                sess.write(journal)
-            except OSError:
-                pass
+        _rollback_attach(
+            sess,
+            base_journal,
+            simulator,
+            port,
+            attach_attempted=attach_attempted,
+            journal_updated=journal_updated,
+        )
         raise
 
     if failures:
-        _best_effort_detach(simulator.udid, port)
-        try:
-            sess.write(journal)
-        except OSError as error:
-            _red(f"could not restore the previous session journal ({error})")
+        _rollback_attach(
+            sess,
+            base_journal,
+            simulator,
+            port,
+            attach_attempted=attach_attempted,
+            journal_updated=journal_updated,
+        )
         raise SystemExit(1)
 
 
@@ -753,13 +847,15 @@ def _final_look(
                 _red(f"simulator {attached_device} is serving scenario '{actual}', not '{selected_scenario}'")
                 failures.append(f"simulator {attached_device.udid} serves '{actual}' instead of '{selected_scenario}'")
     try:
-        pac: Pac | None = netproxy.pac_status(record.service.name)
+        service_name = netproxy.resolve(record.service)
+        pac: Pac | None = netproxy.pac_status(service_name)
     except netproxy.NetworkSetupError as error:
+        service_name = record.service.name
         pac = None
-        _red(f"the PAC on '{record.service.name}' could not be read: {error}")
+        _red(f"the PAC on '{service_name}' could not be read: {error}")
     if pac != Pac(ownership.our_url(port), True):
-        _red(f"the PAC on '{record.service.name}' is not routing to this proxy")
-        failures.append(f"PAC on '{record.service.name}' is not routing to the proxy")
+        _red(f"the PAC on '{service_name}' is not routing to this proxy")
+        failures.append(f"PAC on '{service_name}' is not routing to the proxy")
     try:
         route = netproxy.active_service()
     except netproxy.NetworkSetupError as error:
@@ -779,7 +875,7 @@ def _final_look(
             if isinstance(entry, dict):
                 banner_health["activeScenario"] = entry.get("activeScenario")
                 banner_health["overrideCount"] = entry.get("overrideCount", 0)
-        ui._banner(banner_health, record.service.name, True)
+        ui._banner(banner_health, service_name, True)
         if attached_device is not None and len(record.devices) > 1:
             click.echo(f"  attached: {attached_device} ({len(record.devices)} simulators active)")
 
@@ -874,26 +970,39 @@ def _reap_shutdown_devices(journal: SessionRecord, *, proxy_dead: bool = False) 
 def _down_locked(sess: session.Session, journal: SessionRecord, selector: str | None) -> int:
     port = journal.owner.control_port
     fingerprint = journal.owner.profile_fingerprint
+    proxy_dead = _proxy_proven_dead(journal)
+
+    # When process identity proves the recorded proxy is gone, no simulator is being mocked and
+    # the PAC is pointing at a dead port: restore the Mac's previous settings instead of keeping
+    # sibling entries "attached" to a dead process.
+    if proxy_dead:
+        if selector is not None:
+            try:
+                sim.match_recorded_device(selector, journal.devices)
+            except sim.SimulatorError as error:
+                _red(str(error))
+                return 1
+        click.echo(f"↷ recorded proxy (pid {journal.proxy.pid}) is no longer running — restoring proxy settings")
+        return _teardown(sess, journal)
+
     if selector is not None:
         try:
             target = sim.match_recorded_device(selector, journal.devices)
         except sim.SimulatorError as error:
             _red(str(error))
             return 1
-        proxy_dead = _proxy_proven_dead(journal)
         # Reap shut-down siblings first so we know whether this detach will keep the proxy running
         # or tear down the entire session.
         other_devices = journal.without_devices([target.udid])
-        remaining = _reap_shutdown_devices(other_devices, proxy_dead=proxy_dead)
+        remaining = _reap_shutdown_devices(other_devices, proxy_dead=False)
         if remaining.devices:
-            if not proxy_dead:
-                detached, reason = _detach_on_proxy(target.udid, port, profile_fingerprint=fingerprint)
-                if not detached:
-                    _red(
-                        f"could not detach {target} on the running proxy ({reason}) — "
-                        f"the journal was kept; retry or run `lyrebird down --all`"
-                    )
-                    return 1
+            detached, reason = _detach_on_proxy(target.udid, port, profile_fingerprint=fingerprint)
+            if not detached:
+                _red(
+                    f"could not detach {target} on the running proxy ({reason}) — "
+                    f"the journal was kept; retry or run `lyrebird down --all`"
+                )
+                return 1
             try:
                 sess.write(remaining)
             except OSError as error:
@@ -902,8 +1011,7 @@ def _down_locked(sess: session.Session, journal: SessionRecord, selector: str | 
             others = ", ".join(str(d) for d in remaining.devices)
             click.echo(f"✓ detached {target} ({len(remaining.devices)} simulator(s) still attached: {others})")
             return 0
-        if not proxy_dead:
-            _best_effort_detach(target.udid, port, profile_fingerprint=fingerprint)
+        _best_effort_detach(target.udid, port, profile_fingerprint=fingerprint)
         click.echo(f"✓ detached {target} (last attached simulator)")
         return _teardown(sess, journal)
 
@@ -911,10 +1019,16 @@ def _down_locked(sess: session.Session, journal: SessionRecord, selector: str | 
         return _teardown(sess, journal)
 
     # Several devices recorded: reap shut-down ones first; if 2+ remain live (or simctl could not
-    # be read to prove any shut down), refuse so one agent cannot tear down another's session.
-    live = _reap_shutdown_devices(journal, proxy_dead=_proxy_proven_dead(journal))
+    # be read to prove any shut down), persist any reaping that already succeeded on the proxy and
+    # refuse so one agent cannot tear down another's session.
+    live = _reap_shutdown_devices(journal, proxy_dead=False)
     if len(live.devices) <= 1:
         return _teardown(sess, journal)
+    if live.devices != journal.devices:
+        try:
+            sess.write(live)
+        except OSError as error:
+            _red(f"reaped shut-down simulator(s), but could not update the session journal ({error})")
     listing = "".join(f"\n     · {d.name}  {d.udid}" for d in live.devices)
     _red(
         f"{len(live.devices)} simulators are attached to this session:{listing}\n"
@@ -1046,27 +1160,25 @@ def _start_fresh_log() -> None:
 # MARK: - scenario selection, shared by `use` and `up --use`
 
 
-def _resolve_device_for_command(selector: str | None) -> str | None:
-    """Turn a user-supplied `--simulator` (UDID or device name) into a UDID when the session
-    journal names it, or pass it through so the proxy rejects unknown UDIDs consistently."""
+def _resolve_device_for_command(selector: str | None, *, unproven_exit: int = 1) -> str | None:
+    """Resolve an explicit `--simulator` (or `LYREBIRD_SIMULATOR`) against the live proxy before
+    sending any device-scoped mutation or read.
+
+    Unscoped commands return `None` without a preflight health read so legacy proxies and single-
+    device callers keep working unchanged. Scoped commands verify the proxy supports per-simulator
+    state (`devices` in `/__mock__/health`) so a legacy proxy that ignores `X-Lyrebird-Device` is
+    refused *before* mutating global scenario or run state.
+    """
     effective = api.effective_simulator(selector)
     if effective is None:
         return None
-    journal = _session().read()
-    if isinstance(journal, SessionRecord) and journal.devices:
-        for device in journal.devices:
-            if device.udid == effective:
-                return device.udid
-        named = [device.udid for device in journal.devices if device.name == effective]
-        if len(named) == 1:
-            return named[0]
-        if len(named) > 1:
-            listing = ", ".join(named)
-            raise SystemExit(
-                f"{ui.RED}✗ '{effective}' names {len(named)} attached simulators ({listing})"
-                f" — pass the UDID instead{ui.R}"
-            )
-    return effective
+    health = api._health(unproven_exit=unproven_exit)
+    if health is None:
+        click.echo(f"{ui.RED}✗ proxy not reachable — is it running? (`lyrebird up`){ui.R}")
+        raise SystemExit(unproven_exit)
+    api._require_same_profile(health, unproven_exit=unproven_exit)
+    udid, _view = api.resolve_device_in_health(health, effective, unproven_exit=unproven_exit)
+    return udid
 
 
 def _activate_scenario(name: str, *, device: str | None = None) -> None:
@@ -1216,20 +1328,34 @@ def status(as_json: bool, simulator_selector: str | None) -> None:
     mine = {} if foreign else (raw or {})
     live_devices = mine.get("devices") if isinstance(mine.get("devices"), dict) else None
 
-    # Build the combined list of attached devices from the journal (authoritative for CA/ownership)
-    # enriched with live per-device state from the proxy.
+    # Build the combined list of attached devices from the journal enriched with live per-device
+    # state from the proxy, including any direct API attachments (`POST /__mock__/devices`).
     device_rows: list[dict] = []
+    seen_udids: set[str] = set()
     if isinstance(journal, SessionRecord):
         for device in journal.devices:
+            seen_udids.add(device.udid)
             live = (live_devices or {}).get(device.udid)
             row: dict[str, object] = {"udid": device.udid, "name": device.name}
             if isinstance(live, dict):
                 row["activeScenario"] = live.get("activeScenario")
                 row["overrideCount"] = live.get("overrideCount")
-            elif not foreign and live_devices is not None and raw is not None and raw.get("pid") == journal.proxy.pid:
+            elif not foreign and live_devices is not None and raw is not None and recorded:
                 reasons.append(f"recorded simulator {device} is not attached on the running proxy")
                 intercepting = False
             device_rows.append(row)
+        if not foreign and live_devices is not None and raw is not None and recorded:
+            for udid, live in live_devices.items():
+                if udid not in seen_udids and isinstance(live, dict):
+                    seen_udids.add(udid)
+                    device_rows.append(
+                        {
+                            "udid": udid,
+                            "name": live.get("name"),
+                            "activeScenario": live.get("activeScenario"),
+                            "overrideCount": live.get("overrideCount"),
+                        }
+                    )
     elif live_devices:
         for udid, live in live_devices.items():
             if isinstance(live, dict):
@@ -1241,6 +1367,13 @@ def status(as_json: bool, simulator_selector: str | None) -> None:
                         "overrideCount": live.get("overrideCount"),
                     }
                 )
+
+    # A current engine reporting `devices: {}` passes all traffic through unattributed, so
+    # readiness must fail even when the PAC and proxy process are healthy. Legacy engines omit
+    # `devices` (`live_devices is None`) and keep their single-session readiness semantics.
+    if not foreign and live_devices is not None and not live_devices and raw is not None and recorded:
+        reasons.append("no simulator is attached to this proxy — run `lyrebird up`")
+        intercepting = False
 
     selected_udid: str | None = None
     selected_view: dict = mine
@@ -1270,7 +1403,13 @@ def status(as_json: bool, simulator_selector: str | None) -> None:
             intercepting = False
             selected_view = {}
     else:
-        if isinstance(journal, SessionRecord) and journal.simulator is not None:
+        if len(device_rows) == 1:
+            sole = device_rows[0]
+            sole_udid = sole.get("udid")
+            if isinstance(sole_udid, str):
+                selected_udid = sole_udid
+                simulator = {"udid": sole_udid, "name": sole.get("name")}
+        elif isinstance(journal, SessionRecord) and journal.simulator is not None and not device_rows:
             simulator = {"udid": journal.simulator.udid, "name": journal.simulator.name}
             selected_udid = journal.simulator.udid
         if live_devices is not None and selected_udid is not None and selected_udid in live_devices:

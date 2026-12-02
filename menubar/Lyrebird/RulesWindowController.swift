@@ -86,6 +86,12 @@ final class RulesWindowController: NSWindowController {
                 self.render()
             }
         }
+        requests.onToggleUnattributed = { [weak self] in
+            guard let self else { return }
+            Task {
+                await self.model.setIncludeUnattributedTraffic(!self.model.includeUnattributedTraffic)
+            }
+        }
         detail.onPickStep = { [weak self] step, rule in
             self?.state.pickStep(step, rule: rule)
             self?.render()

@@ -68,9 +68,8 @@ def recent(as_json: bool, simulator_selector: str | None) -> None:
                 else f"  {ui.YELLOW}[{entry['sequenceId']} overrun]{ui.R}"
             )
         advanced = f"  {ui.DIM}advanced {', '.join(entry['advanced'])}{ui.R}" if entry.get("advanced") else ""
-        click.echo(
-            f"  {entry['method']:6} {entry['status']}  {entry['path']}{mark}{step}{advanced}{skipped}{unattr}{sim_tag}"
-        )
+        target = entry.get("path") or entry.get("host") or ""
+        click.echo(f"  {entry['method']:6} {entry['status']}  {target}{mark}{step}{advanced}{skipped}{unattr}{sim_tag}")
 
 
 @click.group(name="scenario")

@@ -293,6 +293,12 @@ def is_intercepted_host(host: str) -> bool:
     return (host or "").lower().split(":")[0] in INTERCEPT_HOSTS
 
 
+def hosts_fingerprint() -> str:
+    """Stable hash of the normalized host routing list, without revealing hostnames."""
+    joined = "\n".join(sorted(set(INTERCEPT_HOSTS)))
+    return hashlib.sha256(joined.encode("utf-8")).hexdigest()[:12]
+
+
 def allow_hosts_regexes() -> list[str]:
     """Regexes for mitmproxy's ``allow_hosts``, which uses ``re.search`` against ``host:port``.
 

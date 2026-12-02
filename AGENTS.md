@@ -27,23 +27,27 @@ Lyrebird's contract for coding agents; assumes a shell and JSON.
 
 Use your own profile. On a shared one, follow
 [the scratch-scenario procedure](#working-on-a-scenario-without-disturbing-anyone) first, and name
-that scenario in the loop. On a shared Mac, one agent runs at a time — see
-[Several agents on one Mac](#several-agents-on-one-mac).
+that scenario in the loop. On a shared Mac, several agents sharing the same profile can run side by
+side on separate simulators — see [Several agents on one Mac](#several-agents-on-one-mac).
 
 ```bash
 lyrebird --profile PATH validate NAME   # offline: non-zero unless that scenario loads whole
-lyrebird --profile PATH up --use NAME   # start, activate the scenario, then relaunch the app
-lyrebird --profile PATH prove ovr_x --timeout 30 -- ACTION…   # reset ovr_x, run the action, non-zero unless it answered in that run
-lyrebird --profile PATH down        # restores the proxy settings that were there before
+lyrebird --profile PATH --simulator UDID up --use NAME   # start (or attach to same-profile session), activate, relaunch
+lyrebird --profile PATH --simulator UDID prove ovr_x --timeout 30 -- ACTION…   # reset ovr_x, run action, prove it answered
+lyrebird --profile PATH --simulator UDID down            # detach only this simulator (restores PAC on last detach)
 ```
+
+With one simulator booted and attached, `--simulator UDID` can be omitted.
 
 The contract:
 
 - **Profile** — always pass `--profile`.
-- **Cleanup** — check `up`'s exit code; on failure stop and run `down`, because setup may have left
-  the proxy running — unless `up` refused over a session you did not start: then wait, see
-  [Several agents on one Mac](#several-agents-on-one-mac). Run `down` on every exit path of a
-  session you started.
+- **Cleanup** — check `up`'s exit code. A fresh `up` unwinds automatically on failure, and a
+  second-simulator attach unwinds only its own simulator — if cleanup was reported incomplete, retry
+  with `lyrebird down --simulator <udid>` so you do not disturb sibling simulators. Run
+  `down --simulator <udid>` on every exit path of a simulator you attached (or `down` for a sole
+  simulator; `down --all` only when intentionally stopping the whole session). Never run `down` over
+  another profile's session: wait, see [Several agents on one Mac](#several-agents-on-one-mac).
 - **Exit codes** — 0 means the postcondition was met, never merely that the command ran.
   `prove` and `assert-answered --run`: 1 = a rule answered nothing in your run; 3 = the assertion
   could not be made, or (`prove`) nothing was asserted because a reset was refused or the action
@@ -87,8 +91,10 @@ thing to be wrong about when something misbehaves later.
 `up --use NAME` is one command because the order inside it matters: the scenario is selected
 before the app is relaunched, so the app's *launch* requests — the ones a `use` afterwards is too
 late for — are answered by the scenario you asked for. If `NAME` does not exist or did not load
-whole, `up` launches nothing, says so, and exits 1 with the proxy still running; run `down`. If a
-UI-test runner owns the app instead, pass `--no-relaunch` and launch it only once `up` exited 0.
+whole, `up` launches nothing, says so, unwinds what it set up (for a second-simulator attach,
+leaving existing simulators untouched), and exits 1; if incomplete cleanup is reported, retry with
+`lyrebird down --simulator <udid>`. If a UI-test runner owns the app instead, pass `--no-relaunch`
+and launch it only once `up` exited 0.
 
 `use NAME` on its own is still how you switch mid-run. It affects the requests that come *after*
 it and relaunches nothing: an app that cached its launch response needs
@@ -132,15 +138,18 @@ Several agents sharing the **same profile** can run side by side, each on its ow
 - **Attach:** the first `up --simulator X` starts the proxy and installs the PAC. A second agent's
   `up --simulator Y` on the same profile trusts the CA in `Y`, attaches `Y` to the running proxy,
   and relaunches `Y`'s app without disturbing `X`. Two agents picking the *same* simulator `X` are
-  still refused so they cannot clobber each other's scenario or run evidence.
+  still refused so they cannot clobber each other's scenario or run evidence. If attaching `Y` fails
+  (for example, relaunch fails), `up` detaches only `Y` and keeps `X` running; if rollback reports
+  incomplete cleanup, run `lyrebird down --simulator Y` to finish cleaning up `Y` without disturbing `X`.
 - **Work:** each agent passes `--simulator <udid>` (or exports `LYREBIRD_SIMULATOR=<udid>`) to
   `use`, `reset`, `prove`, `assert-answered`, `sequence wait`, `relaunch` and `status`. Traffic
   from `Y` never credits a run on `X` or advances `X`'s sequences.
 - **Detach:** each agent runs `down --simulator <udid>` on its own exit path. Detaching `X` leaves
   `Y` intercepting; detaching the last live simulator stops the proxy and restores the previous PAC
-  settings (shut-down siblings are reaped automatically). Bare `lyrebird down` refuses while two or
-  more booted simulators are attached — pass `--simulator <udid>` to detach yours, or `--all` only
-  when intentionally tearing down the whole session.
+  settings (shut-down siblings are reaped automatically, and a proven-dead proxy triggers full PAC
+  restoration). Bare `lyrebird down` refuses while two or more booted simulators are attached — pass
+  `--simulator <udid>` to detach yours, or `lyrebird down --all` only when intentionally tearing down
+  the whole session.
 - **Different profiles:** one proxy serves one profile. If another profile owns the session, `up`
   still refuses naming that session's port and profile; poll
   `LYREBIRD_CONTROL_PORT=<that port> lyrebird status --json` until `proxyUp` is `false` before
@@ -302,9 +311,13 @@ settings in. Exit 0 means they are back; exit 1 means they are not, and it says 
 including a PAC somebody set by hand since, which it never writes over: it prints the settings it
 recorded at `up` for you to put back yourself.
 
-There is one such session per user, so `up` refuses while one exists — even this profile's. For a
-session you started, to put a different scenario in front of the app: `lyrebird use NAME && lyrebird
-relaunch`.
+There is one PAC-owning session per user, shared across simulators on the **same profile**. To add
+a second simulator `Y` while `X` is running on the same profile, run `lyrebird --profile PATH up
+--simulator Y --use NAME`. `up` refuses when a *different* profile owns the session or when the
+*same* simulator is already attached; to put a different scenario in front of an already-attached
+simulator, run `lyrebird --profile PATH --simulator X use NAME && lyrebird --profile PATH
+--simulator X relaunch`. To intentionally stop a multi-simulator session all at once, run
+`lyrebird down --all`.
 
 ## Making a scenario
 

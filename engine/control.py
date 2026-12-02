@@ -17,15 +17,19 @@ running state of profile A, which holds the control port.
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Any, Literal
 
 from aiohttp import web
 from aiohttp.typedefs import Handler
 
 import config
+import ownership
 import rules
+import session
 from store import (
     DeviceAlreadyAttached,
     DeviceRequired,
@@ -45,7 +49,41 @@ _BODY_METHODS = ("POST", "PUT", "PATCH", "DELETE")
 # works after a crash. `/proxy.pac` is fetched by macOS, which knows nothing about profiles.
 _PROFILE_HEADER = "X-Lyrebird-Profile"
 _DEVICE_HEADER = "X-Lyrebird-Device"
+_JOURNAL_MANAGED_HEADER = "X-Lyrebird-Journal-Managed"
 _UNSCOPED_PATHS = frozenset({"/__mock__/health", "/proxy.pac"})
+_JOURNAL_SYNC_TIMEOUT = 2.0
+
+
+def _sync_journal_device(action: Literal["attach", "detach"], udid: str, name: str = "") -> str | None:
+    """Mirror a direct API device attach/detach into `session.json` when this proxy owns it.
+
+    Skipped when the CLI sets `X-Lyrebird-Journal-Managed: 1` (the CLI already holds the session
+    lock and updates `session.json` itself). Returns None on success or when no matching session
+    journal exists; returns an error string if our journal could not be locked or written.
+    """
+    sess = session.Session()
+    if not sess.journal_path.exists():
+        return None
+    try:
+        with sess.locked(timeout=_JOURNAL_SYNC_TIMEOUT):
+            journal = sess.read()
+            if not isinstance(journal, ownership.SessionRecord):
+                return None
+            if (
+                journal.proxy.pid != os.getpid()
+                or journal.owner.control_port != config.CONTROL_PORT
+                or journal.owner.profile_fingerprint != config.PROFILE_FINGERPRINT
+            ):
+                return None
+            if action == "attach":
+                updated = journal.with_device(ownership.Simulator(udid, name))
+            else:
+                updated = journal.without_devices([udid])
+            if updated != journal:
+                sess.write(updated)
+            return None
+    except (session.LockBusy, OSError) as error:
+        return str(error)
 
 
 def _allowed_hosts() -> set[str]:
@@ -172,12 +210,42 @@ def make_app(
             return web.json_response({"error": "name_required", "detail": "simulator name is required"}, status=400)
         if scenario is not None and (not isinstance(scenario, str) or not scenario):
             return web.json_response({"error": "name_required", "detail": "scenario name must be a string"}, status=400)
-        state = store.attach_device(udid, name, scenario or "default")
+        clean_udid = udid.strip()
+        clean_name = name.strip()
+        target_scenario = scenario or "default"
+        if clean_udid in store.devices:
+            raise DeviceAlreadyAttached(f"simulator '{clean_udid}' is already attached")
+        if target_scenario not in store.scenarios:
+            raise UnknownScenario(f"no scenario named '{target_scenario}' in this profile")
+        journal_managed = request.headers.get(_JOURNAL_MANAGED_HEADER) == "1"
+        if not journal_managed:
+            sync_error = await asyncio.to_thread(_sync_journal_device, "attach", clean_udid, clean_name)
+            if sync_error is not None:
+                return web.json_response(
+                    {"error": "session_busy", "detail": f"could not update session journal: {sync_error}"},
+                    status=503,
+                )
+        try:
+            state = store.attach_device(clean_udid, clean_name, target_scenario)
+        except UnknownScenario:
+            if not journal_managed:
+                await asyncio.to_thread(_sync_journal_device, "detach", clean_udid)
+            raise
         return web.json_response({"udid": state.udid, "name": state.name, "activeScenario": state.active_name})
 
     @routes.delete("/__mock__/devices/{udid}")
     async def devices_detach(request: web.Request) -> web.StreamResponse:
         udid = request.match_info["udid"]
+        if udid not in store.devices:
+            raise UnknownDevice(f"simulator '{udid}' is not attached to this proxy")
+        journal_managed = request.headers.get(_JOURNAL_MANAGED_HEADER) == "1"
+        if not journal_managed:
+            sync_error = await asyncio.to_thread(_sync_journal_device, "detach", udid)
+            if sync_error is not None:
+                return web.json_response(
+                    {"error": "session_busy", "detail": f"could not update session journal: {sync_error}"},
+                    status=503,
+                )
         state = store.detach_device(udid)
         if on_detach is not None:
             on_detach(state.udid)

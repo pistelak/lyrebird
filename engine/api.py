@@ -16,6 +16,7 @@ import ui
 CONTROL = config.CONTROL_ORIGIN
 _PROFILE_HEADER = "X-Lyrebird-Profile"  # says which profile this call means; see `_profile_mismatch`
 _DEVICE_HEADER = "X-Lyrebird-Device"  # says which attached simulator UDID this call means
+_JOURNAL_MANAGED_HEADER = "X-Lyrebird-Journal-Managed"  # set by CLI calls that already hold the session lock
 _HEALTH_PATH = "/__mock__/health"
 
 # The one transport. `ProxyHandler({})` because an `http_proxy` in the environment — or a macOS
@@ -79,6 +80,7 @@ def _request(
     payload: Any = None,
     device: str | None = None,
     profile_fingerprint: str | None = None,
+    journal_managed: bool = False,
 ) -> urllib.request.Request:
     """The one place a control request is built: origin and `Host` from `port` (this profile's
     port when None — the guard answers 421 to any other Host), the profile header on every call,
@@ -96,6 +98,8 @@ def _request(
     headers = {"Host": host, _PROFILE_HEADER: fingerprint}
     if device is not None:
         headers[_DEVICE_HEADER] = device
+    if journal_managed:
+        headers[_JOURNAL_MANAGED_HEADER] = "1"
     data = None
     if payload is not None:
         data = json.dumps(payload).encode()
@@ -110,6 +114,7 @@ def _get_json(
     port: int | None = None,
     unproven_exit: int = 1,
     device: str | None = None,
+    profile_fingerprint: str | None = None,
 ) -> Any:
     """The proxy's answer, or None for "nothing usable answered".
 
@@ -118,7 +123,9 @@ def _get_json(
     read as unreachable — see test_health_on_a_port_answers_a_real_control_server.
     """
     try:
-        with _open(_request(path, port=port, device=device), timeout) as response:
+        with _open(
+            _request(path, port=port, device=device, profile_fingerprint=profile_fingerprint), timeout
+        ) as response:
             return json.loads(response.read().decode())
     except urllib.error.HTTPError as error:
         # A mismatch is an answer, not an outage: returning None would point at a dead port.
@@ -158,9 +165,21 @@ def _require_same_profile(health: dict, *, unproven_exit: int = 1) -> None:
         raise SystemExit(unproven_exit)
 
 
-def _health(port: int | None = None, *, unproven_exit: int = 1, device: str | None = None) -> dict | None:
+def _health(
+    port: int | None = None,
+    *,
+    unproven_exit: int = 1,
+    device: str | None = None,
+    profile_fingerprint: str | None = None,
+) -> dict | None:
     """The health payload of the proxy on `port` (this profile's port when None), or None."""
-    payload = _get_json(_HEALTH_PATH, port=port, unproven_exit=unproven_exit, device=device)
+    payload = _get_json(
+        _HEALTH_PATH,
+        port=port,
+        unproven_exit=unproven_exit,
+        device=device,
+        profile_fingerprint=profile_fingerprint,
+    )
     return payload if isinstance(payload, dict) else None
 
 
@@ -173,6 +192,7 @@ def _control(
     device: str | None = None,
     port: int | None = None,
     unproven_exit: int = 1,
+    journal_managed: bool = False,
 ) -> Any:
     """Call the control API, or exit with its error message.
 
@@ -182,7 +202,17 @@ def _control(
     on a stranger's running state.
     """
     try:
-        with _open(_request(path, port=port, method=method, payload=payload, device=device), timeout) as response:
+        with _open(
+            _request(
+                path,
+                port=port,
+                method=method,
+                payload=payload,
+                device=device,
+                journal_managed=journal_managed,
+            ),
+            timeout,
+        ) as response:
             return json.loads(response.read().decode())
     except urllib.error.HTTPError as error:
         body = _error_body(error)
@@ -204,9 +234,16 @@ def _control(
 
 
 def effective_simulator(selector: str | None) -> str | None:
-    """The simulator selector for a command: explicit subcommand option, else top-level/env config."""
+    """The simulator selector for a command: explicit subcommand option, else top-level/env config.
+
+    An explicit empty or whitespace-only `--simulator` option is refused as a usage error rather
+    than silently falling back to an unscoped command.
+    """
     if selector is not None:
-        return selector.strip()
+        stripped = selector.strip()
+        if not stripped:
+            raise click.UsageError("--simulator needs a device UDID or name.")
+        return stripped
     return config.SIMULATOR
 
 

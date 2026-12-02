@@ -146,8 +146,10 @@ class Lyrebird:
             "proxyPort": config.PROXY_PORT,
             "controlPort": config.CONTROL_PORT,
             # The configured host list is deliberately NOT exposed: no client needs it, and it is
-            # private data belonging to whoever wrote the profile.
+            # private data belonging to whoever wrote the profile. A digest suffices for `up` to
+            # detect when `profile.json` hosts changed since this proxy started.
             "profileFingerprint": config.PROFILE_FINGERPRINT,
+            "hostsFingerprint": config.hosts_fingerprint(),
             "simBundleId": config.PROFILE.sim_bundle_id,
             "pid": os.getpid(),
             "startedAt": self.started_at,
@@ -286,13 +288,16 @@ class Lyrebird:
             return
 
         attr = self._attribution_for(flow.client_conn)
-        udid = attr.udid if attr.udid is not None and attr.udid in self.store.devices else None
+        device_state = self.store.devices.get(attr.udid) if attr.udid is not None else None
+        udid = device_state.udid if device_state is not None else None
         flow.metadata["mock_simulator"] = udid
-        if udid is None:
+        if device_state is None or udid is None:
             # Never answer an unattributed client from somebody's scenario: pass through to
             # upstream untouched and tag the entry in `recent` so a missing answer can be diagnosed.
             flow.metadata["mock_unattributed"] = attr.reason or "detached"
             return
+        attachment_id = device_state.attachment_id
+        flow.metadata["mock_attachment_id"] = attachment_id
 
         pathname = flow.request.path.split("?", 1)[0]
         query = dict(flow.request.query)
@@ -309,8 +314,10 @@ class Lyrebird:
             # it — which is why sequences need no generation or staleness tracking. A per-step delay
             # would break this, because you would have to pick the step first.
             await asyncio.sleep(delay_ms / 1000)
-            if udid not in self.store.devices:
-                # Detached while we slept: pass through untouched rather than serving a dead device.
+            live_state = self.store.devices.get(udid)
+            if live_state is None or live_state.attachment_id != attachment_id:
+                # Detached (or detached and reattached under a new attachment) while we slept: pass
+                # through untouched rather than serving a stale attachment.
                 flow.metadata["mock_simulator"] = None
                 flow.metadata["mock_unattributed"] = "detached"
                 return
@@ -445,9 +452,11 @@ class Lyrebird:
 
         if pending and flow.response is not None:
             udid = flow.metadata.get("mock_simulator")
-            if udid is None or udid not in self.store.devices:
-                # The device was detached while upstream was in flight: leave the real response
-                # untouched instead of serving mocked content to a detached simulator.
+            attachment_id = flow.metadata.get("mock_attachment_id")
+            live_state = self.store.devices.get(udid) if udid is not None else None
+            if live_state is None or live_state.attachment_id != attachment_id:
+                # The device was detached (or reattached under a new attachment) while upstream was
+                # in flight: leave the real response untouched.
                 flow.metadata["mock_patch_skipped"] = "detached"
             elif self._apply_patch(flow.response, pending):
                 matched = pending["id"]
