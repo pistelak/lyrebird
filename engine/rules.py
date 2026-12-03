@@ -42,25 +42,12 @@ from functools import lru_cache
 from typing import Any, TypeGuard
 
 SCHEMA_VERSION = 1  # the scenario-file format this engine reads; see `normalise_scenario`
-# The ceiling on a per-override `delayMs`, so a typo cannot wedge a flow indefinitely. Here
-# rather than in `config` because it is not configuration: the proxy applies it and
-# `describe_rewrite` reports it, and a rule described as waiting two minutes while the wire
-# waits one is the drift this module exists to prevent — see
-# test_describe_rewrite_reports_the_delay_the_proxy_will_apply.
+# The ceiling on a per-override `delayMs`, so a typo cannot wedge a flow indefinitely.
 MAX_DELAY_MS = 60_000
-# The largest body `describe_rewrite` will hand back inside a sequence step. Each step is
-# described after inheritance, so one 1 MB body on the parent of a 50-step sequence is 50 MB of
-# snapshot — the same body, repeated, for a pane that only needs to say how big it is. Over this,
-# a step reports its size and says the body was left out; see
-# test_describe_rewrite_omits_a_step_body_too_large_to_repeat.
-MAX_DESCRIBED_BODY_BYTES = 256 * 1024
 VALID_MODES = ("replace", "patch")
 VALID_PATCH_STRATEGIES = ("appendToArray",)
 VALID_EXHAUSTION_POLICIES = ("error", "repeatLast")
-# Statuses that must not carry a body or a Content-Length. Here rather than in `addon` because
-# both the wire and the summary of what a rule answers with have to agree about them: a rule
-# described as sending 8 bytes with a 204 describes a response no request receives — see
-# test_describe_rewrite_reports_no_body_for_a_bodyless_status.
+# Statuses that must not carry a body or a Content-Length.
 BODYLESS_STATUSES = (204, 304)
 
 # A step is the response half of an override and nothing else. Listing what is allowed rather than
@@ -224,12 +211,7 @@ def effective_delay_ms(override: Mapping[str, Any]) -> int | None:
 
 
 def effective_status(spec: Mapping[str, Any]) -> int:
-    """The status a `replace` answers with: its own, or 200 when it names none.
-
-    One spelling, shared by the wire (`addon._answer`) and by `describe_rewrite`, so a client shown
-    "200" is shown the status it will actually get. Two copies of `or 200` would be two places to
-    change the default in, and the summary exists precisely so no one has to know it.
-    """
+    """The status a `replace` answers with: its own, or 200 when it names none."""
     return int(spec.get("status") or 200)
 
 
@@ -271,37 +253,6 @@ def is_plain_object(value: Any) -> TypeGuard[Mapping[str, Any]]:
     """A TypeGuard rather than a plain bool so that the `if not is_plain_object(x): return` shape
     used throughout this module narrows `x` for the type checker instead of needing a cast."""
     return isinstance(value, Mapping)
-
-
-def _matcher_shape(matcher: Any) -> tuple:
-    """One comparable shape for a matcher: what it constrains, in the terms the wire compares by.
-
-    Truthiness, `str(value)` and the upper-cased method are `explain_matcher`'s own rules, not new
-    ones: two matchers that this says are the same are two matchers that accept exactly the same
-    requests, which is the only sense in which one rule's trigger *is* another rule.
-    """
-    fields = matcher if is_plain_object(matcher) else {}
-    method = fields.get("method")
-    query = fields.get("query") or {}
-    # Collapse stars so equivalent triggers stay linked — see
-    # test_same_matcher_links_a_double_star_trigger_to_a_single_star_rule.
-    path = re.sub(r"\*+", "*", fields.get("path") or "") or None
-    return (
-        method.upper() if isinstance(method, str) and method else None,
-        path,
-        tuple(sorted((key, str(value)) for key, value in query.items())) if is_plain_object(query) else (),
-        fields.get("bodyContains") or None,
-    )
-
-
-def same_matcher(a: Any, b: Any) -> bool:
-    """Do two matchers constrain requests identically?
-
-    One definition, because the only caller is a claim made to a client — that a sequence's trigger
-    is some other rule — and a client comparing matchers itself would be comparing them by rules of
-    its own: `POST` against `post`, `2` against `"2"`, an absent field against an explicit null.
-    """
-    return _matcher_shape(a) == _matcher_shape(b)
 
 
 # MARK: - Sequences
@@ -446,139 +397,6 @@ def wire_response(spec: Mapping[str, Any]) -> dict:
         "headers": {key: value for key, value in headers.items() if key.lower() != "content-length"},
         "body": body,
     }
-
-
-# MARK: - Describing a rule
-#
-# One summary of what a rule answers with, for a client that shows rules but must not decide
-# anything about them. Every field comes from the helpers above rather than from a second reading
-# of the schema, so a change to step inheritance or to the exhaustion default cannot leave a
-# client describing behaviour this engine no longer has.
-
-
-def _body_summary(wire: Mapping[str, Any]) -> tuple[str, int | None]:
-    """The kind and the byte size of an already-shaped answer's body.
-
-    It takes the output of `wire_response` and classifies it; it does not decide anything. Whether a
-    status carries a body is `wire_response`'s question, asked once — asking it here as well is a
-    second implementation of the same rule, and the two would answer differently the day one of them
-    learns a new status.
-
-    Sized as `addon._answer` encodes the payload — `json.dumps` for anything that is not a string,
-    then utf-8. That is the size before any `Content-Encoding` the rule's own headers ask for:
-    mitmproxy compresses such a body on the way out, and the wire then carries more bytes than the
-    payload — see test_a_content_encoding_is_applied_after_the_described_size.
-    """
-    body = wire.get("body")
-    if body is None:
-        return "none", None
-    if isinstance(body, str):
-        return "text", len(body.encode("utf-8"))
-    return "json", len(json.dumps(body).encode("utf-8"))
-
-
-def _step_summary(override: Mapping[str, Any], step: Mapping[str, Any]) -> dict:
-    """One sequence step, as the wire would answer it, and which of its fields it did not write.
-
-    Through `step_view` and then `wire_response`, not the raw step: a step that omits `body` answers
-    with the parent's, and a step that sets 304 answers with none however much it inherited — see
-    test_describe_rewrite_shows_what_a_step_inherits and
-    test_describe_rewrite_reports_no_body_for_a_step_that_turns_bodyless.
-    """
-    wire = wire_response(step_view(override, step))
-    kind, size = _body_summary(wire)
-    # Reported, then left out: the size is what a pane shows, and repeating a megabyte of body once
-    # per step is a snapshot that grows with the square of what a scenario holds. The key is absent
-    # rather than false when the body is included, so the ordinary step stays the ordinary shape.
-    omitted = size is not None and size > MAX_DESCRIBED_BODY_BYTES
-    return {
-        "status": wire["status"],
-        "headers": wire["headers"],
-        "body": None if omitted else wire["body"],
-        **({"bodyOmitted": True} if omitted else {}),
-        "bodyKind": kind,
-        "bodyBytes": size,
-        # Which of these values came from the parent. A pane showing an inherited body as the step's
-        # own invites an edit to the step that changes nothing, because the value is not written
-        # there; sorted so the list does not depend on the order the fields happen to be checked in.
-        "inherited": sorted(field for field in STEP_FIELDS if field not in step),
-    }
-
-
-def describe_rewrite(override: Mapping[str, Any]) -> dict:
-    """What a validated override answers with, in one flat summary.
-
-    It describes; it does not validate, and it does not decide. Rule semantics — which rule wins,
-    which step is selected, what a patch merges into — stay in this module and in the store, and a
-    client that renders this dict is the only kind of client that cannot drift away from them.
-
-    `active` is here as well as in `store.answer_states`, because that one describes a run and a
-    scenario merely being browsed has none: the field a client reads must not depend on which
-    scenario it is looking at.
-
-    The top-level response fields (`status`, `bodyKind`, `bodyBytes`) belong to a rule that answers
-    with one response. A sequenced rule does not: its answers are its steps, each described here
-    after inheritance, so those fields are empty and `sequence` is what a reader must use instead.
-    """
-    steps = sequence_steps(override)
-    mode = override.get("mode")
-    patch = override.get("patch")
-    patching = mode == "patch"
-    # Only a plain `replace` rule answers with a body of its own: a sequenced rule answers with its
-    # steps, and a patch answers with the upstream body merged — the wire ignores a `body` a patch
-    # rule carries, and describing one would name a payload no request ever receives.
-    if steps is not None or patching:
-        kind, size = "none", None
-    elif override.get("bodyFile") and effective_status(override) not in BODYLESS_STATUSES:
-        # The bytes live beside the scenario and are sent as they are; `none` here read as "No body"
-        # in the app for a rule that answers with a file — see test_describe_rewrite_calls_a_file_body_a_file.
-        kind, size = "file", None
-    else:
-        kind, size = _body_summary(wire_response(override))
-    if steps is not None:
-        status = None  # each step carries its own, reported below
-    elif patching:
-        # A patch that forces no status preserves the upstream's, which this engine has not seen —
-        # `null` is the whole answer, and reporting 200 would be a claim about someone else's
-        # response.
-        status = override.get("status")
-    else:
-        # Not `override.get("status")`: a replace that names none answers 200, and reporting `null`
-        # would leave every client re-deriving the default this summary exists to carry.
-        status = effective_status(override)
-    summary = {
-        # First, and on every row: a browsed scenario's rules have no runtime state, so `answer` is
-        # null there and a client reading activeness off it would fall back to reading the stored
-        # `active` field itself — a second implementation of `is_active`, whose encoding is not
-        # obvious (a missing key means active, and only a literal `false` switches a rule off).
-        # See test_describe_rewrite_reports_the_engines_own_reading_of_activeness.
-        "active": is_active(override),
-        "mode": mode,
-        "status": status,
-        "bodyKind": kind,
-        "bodyBytes": size,
-        # Present as None for a `replace` rule rather than absent, so one shape decodes both modes.
-        "patchKeys": (len(patch) if is_plain_object(patch) else 0) if patching else None,
-        "patchStrategy": override.get("patchStrategy") if patching else None,
-        # The delay as it will be applied, not as it was written; the flag is what tells a reader
-        # the two differ. Absent rather than false when they agree, like `bodyOmitted`.
-        "delayMs": effective_delay_ms(override),
-        **({"delayCapped": True} if (override.get("delayMs") or 0) > MAX_DELAY_MS else {}),
-        "sequence": None,
-    }
-    if steps is not None:
-        summary["sequence"] = {
-            # The matcher itself, as stored, or None for the implicit `self`. `store.sequence_states`
-            # reports the *word* ("self"/"match") because a cursor is all it describes; a client
-            # showing what moves a sequence on needs the request that does it, and deriving one from
-            # the other is the reimplementation this endpoint exists to spare it.
-            "advanceOn": advance_matcher(override),
-            # Via `exhaustion_policy`, so an omitted `onExhausted` reads as the "error" the engine
-            # will actually apply — a client showing "none" would promise a rule that keeps serving.
-            "onExhausted": exhaustion_policy(override),
-            "steps": [_step_summary(override, step) for step in steps],
-        }
-    return summary
 
 
 # MARK: - Validation

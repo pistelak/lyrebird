@@ -141,7 +141,7 @@ not exist or did not load whole, and exits non-zero with the proxy left running 
 `down`. If `simBundleId` isn't set, relaunch the app yourself; if something else owns the launch —
 a UI-test runner — pass `--no-relaunch` and start it once `up` has exited 0.
 
-To review prepared scenarios visually, use the optional [macOS scenario browser](#macos-app).
+To monitor whether interception is active, stop a running session, or switch scenarios during a demo, use the optional [macOS menu-bar app](#macos-app).
 
 ## Driving it from an agent
 
@@ -161,25 +161,12 @@ cost the most time.
 
 ## macOS app
 
-The optional macOS app requires **macOS 26 or newer** and is a companion for browsing scenarios
-your coding agent has prepared. Building it requires Xcode 26 or newer with the macOS 26 SDK.
-Its menu-bar controls manage interception; the scenario browser lets you inspect what each
-scenario will do before trying it. Open
-**Scenarios** from the menu bar to explore the saved requests, responses, and sequence transitions.
-Scenario notes explain the intended test case; the detail pane shows the matching conditions and
-configured response body.
+The optional menu-bar app (`LSUIElement`, requires **macOS 26 / Xcode 26** or newer) gives you
+at-a-glance visibility into whether Lyrebird is intercepting, lets you detach a simulator or stop
+all sessions with one click, switch scenarios (including folder submenus) and relaunch during
+demos, or open your profile's `scenarios/` folder directly in Finder.
 
-A single click browses a scenario. Double-clicking activates it when you are ready to try it in
-your iOS app. **Recent** shows the requests recorded during the run and which rules answered them.
-
-![The macOS scenario browser showing a synthetic GET → DELETE → GET sequence and its configured JSON response.](docs/images/sequence.png)
-
-*In this synthetic example, GET returns three items. DELETE advances the sequence, and subsequent
-GETs return the remaining two. Scenarios that live in a folder appear under it in the sidebar. A
-rule can replace a response outright, patch the real one, or step through a sequence — the detail
-pane says which, and what it answers with.*
-
-See the [macOS app guide](menubar/README.md) for installation, menu-bar controls, and configuration.
+See the [macOS app guide](menubar/README.md) for building, installation, and controls.
 
 ## Profiles
 
@@ -299,12 +286,12 @@ the CA.
 
 ## More
 
-`bin/lyrebird` has `init`, `up`, `down`, `status`, `use`, `recent`, `validate`, `explain-match`,
-`reset`, `assert-answered`, `sequence`, `scenario reload` and `relaunch`. `bin/lb` is a shorter
+`bin/lyrebird` has `init`, `up`, `down`, `status`, `use`, `apply`, `recent`, `validate`, `explain-match`,
+`reset`, `assert-answered`, `prove`, `sequence`, `scenario reload` and `relaunch`. `bin/lb` is a shorter
 alias for it.
 
 - [Engine guide](engine/README.md) — the full rule schema, matching order, control API, ports, tests
-- [macOS scenario browser](menubar/README.md) — inspect scenarios prepared by your agent; build and install the optional app
+- [macOS menu-bar app](menubar/README.md) — status indicator, kill switch, and demo switcher; build and install the optional app
 - [AGENTS.md](AGENTS.md) — driving Lyrebird from a coding agent
 - [Troubleshooting](TROUBLESHOOTING.md) — symptoms, their usual causes, and reading the proxy log
 - [Contributing](CONTRIBUTING.md)

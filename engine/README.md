@@ -220,34 +220,6 @@ returns **404** `unknown_device`.
     every file read from it is reported. An empty list does not certify that what is served matches
     the disk. A successful `scenario reload` publishes fresh stamps with the fresh rules; a refused
     one keeps the old stamps beside the old rules, so the list stands.
-- `GET /rules` — the active scenario's rules, each carrying `rewrite`, `answer` (its row from
-  `answers`) and `sequenceState` (its row from `sequences`, or `null`). `?scenario=NAME` browses a
-  loaded scenario instead: the same rules and the same `rewrite`, with `answer` and `sequenceState`
-  `null` on every row, because cursors and counts belong to the scenario the proxy is actually
-  serving. `active` says which of the two you are reading, and browsing never switches the proxy —
-  that is `PUT /scenarios/active`. Naming the active scenario returns exactly the parameterless
-  snapshot; an unknown name is **404** `unknown_scenario` and an empty one **400** `name_required`.
-  A rejected `default.json` is the exception: `default` always exists in memory, so browsing it
-  returns **200** with empty `rules` and the file's problems in `notWhole`.
-  It exists so a client can show what a scenario rewrites without reimplementing rule semantics:
-  `rewrite` is the *engine's* description of what that rule answers with — `active` (true unless
-  the stored value is literal `false`), `mode`, the `status` that will actually be sent (200
-  for a `replace` naming none; `null` for a patch forcing none, which keeps the real response's),
-  `bodyKind`/`bodyBytes` sized as the payload is encoded (utf-8 or JSON, before any `Content-Encoding` the rule's headers ask for) and reported as none for a bodyless 204/304,
-  `patchKeys`/`patchStrategy`, `delayMs` as it will actually be applied (with `delayCapped: true`
-  when the rule asked for longer than the 60 s ceiling), and for a sequenced rule the `advanceOn`
-  matcher as
-  stored (`null` when it advances on its own answer), `advanceOnRule` — the id of the rule in the
-  same scenario whose `match` describes exactly those requests, or `null` when no rule does — the
-  `onExhausted` that will actually apply,
-  and each step as the wire would answer it — `status`, `headers`, `body`, `bodyKind`/`bodyBytes`,
-  and `inherited`, the fields it took from the parent rather than writing itself. A step body over
-  256 KiB is sent as `null` with `bodyOmitted: true` (its size is still reported): every step is
-  described after inheritance, so one large body on a parent would otherwise be repeated once per
-  step. A sequenced rule leaves the top-level `status` and body fields empty,
-  because its answers are its steps, and a patch reports no body of its own, because it answers with
-  the upstream's. `notWhole` is this scenario's entries from `scenariosNotWhole`,
-  so a window can say a rule was dropped instead of quietly showing a shorter list.
 - `POST /reset` — start a fresh run in the active scenario: rewind sequence cursors and clear answer
   counts, for every rule or one named with `{"id": ...}`. Returns `{"scenario": …, "reset": {id:
   runId}}` — the run id per rule is what binds a later assertion to this boundary
@@ -339,18 +311,16 @@ a grouped scenario), sent byte for byte under the `Content-Type` header the rule
 `Content-Encoding` header describes the file as it is, the proxy does not encode it again. It is
 read when the scenario loads, so a missing, unreadable or escaping file drops the rule and marks the
 scenario not whole, exactly like a malformed rule; replace the file, then `scenario reload`. A
-bodyless status (204, 304) sends no body, file or not. `/rules` describes such a rule as
-`bodyKind: "file"` with no size.
+bodyless status (204, 304) sends no body, file or not.
 
 `notes` is the only free-text field — JSON has no comments, and a rule usually needs a sentence
 saying why it exists. When a file is read, an override that carries an unknown field is reported and
 skipped, naming the field; the rest of its scenario still loads at startup, and a reload refuses
 whole.
 
-Every number in a rule, wherever it sits — a body, a patch, a query — is a finite double or a signed
-64-bit integer, and a rule carrying anything else is refused naming the field. The menu-bar app
-decodes into those types; an identifier above 2^63−1 would be shown, and copied, rounded, so write it
-as a string.
+Every number in a rule, wherever it sits — a body, a patch, a query — must be a finite double or a
+signed 64-bit integer, and a rule carrying anything else is refused naming the field. Write
+identifiers above 2^63−1 as strings so JSON decoders do not round them.
 
 `match` supports these fields and no others — an unknown one is rejected rather than ignored,
 because a typo'd field is not a stricter matcher but a missing constraint:
@@ -368,7 +338,7 @@ documentation, maintained by hand, so keep them in step with it.
 
 `delayMs` delays a matched response (that flow only), up to a ceiling of 60 s — a typo must not be
 able to wedge a flow indefinitely. The delay is applied before the mode is looked at, so it holds a
-`replace`, a `patch` and a sequenced rule alike, and `GET /rules` reports the capped value. Most-specific wins: fewer wildcards first,
+`replace`, a `patch` and a sequenced rule alike. Most-specific wins: fewer wildcards first,
 then a longer path, then more constraints — so a rule that also pins a query parameter beats a
 generic rule on the same path. `lyrebird explain-match METHOD PATH` shows which rule a given request
 would select and why each of the others would not, including the ones that matched and lost — which

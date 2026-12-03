@@ -29,7 +29,6 @@ from aiohttp.typedefs import Handler
 
 import config
 import ownership
-import rules
 import session
 from store import (
     DeviceAlreadyAttached,
@@ -336,122 +335,6 @@ def make_app(
                 "answers": None if selected is None else selected["answers"],
                 "devices": devices,
                 **meta,
-            }
-        )
-
-    @routes.get("/__mock__/rules")
-    async def rules_snapshot(request: web.Request) -> web.StreamResponse:
-        """The rules of one scenario, each with the engine's own description of what it answers with
-        and the runtime state it has. It exists so a client can show rules without reimplementing
-        which rule wins, which step is next or what a patch does.
-
-        `?scenario=NAME` *browses* that scenario instead of the active one, which is what a sidebar
-        does when the pointer moves down a list: looking is not switching, and a read that activated
-        what it was asked about would repoint the running proxy at every scenario a user glanced at.
-        `active` says which of the two a snapshot is, so a window can never present a scenario it is
-        merely reading as the one answering requests.
-
-        Nothing is awaited: unlike `health` this needs no meta, and the reads below — the rules,
-        their answer counts, their cursors and the problems recorded against the scenario — would
-        otherwise be split by a suspension, pairing one scenario's rules with another's counters. The
-        handler stays synchronous and every row describes the same moment.
-        """
-        device = _requested_device(request)
-        requested = request.query.get("scenario")
-        if requested is not None and not requested:
-            # Checked before any lookup: `?scenario=` is a client that meant to name one and
-            # sent nothing, not a client asking after a scenario called "".
-            return web.json_response({"error": "name_required"}, status=400)
-
-        # Resolve which device's runtime applies: parameterless always needs one (single-device
-        # default or explicit `X-Lyrebird-Device`); browsing a named scenario only binds to a
-        # device when one was named or when exactly one is attached.
-        target_dev = (
-            store.resolve_device(device)
-            if (requested is None or device is not None or len(store.devices) == 1)
-            else None
-        )
-        matching_inline = (
-            requested is not None
-            and target_dev is not None
-            and target_dev.inline_scenario is not None
-            and requested == target_dev.active_name
-        )
-        if requested is not None and not matching_inline:
-            # Validated here rather than left to the membership test: this handler looks the
-            # scenario up itself, so without it a name that could never be one — `../x`, three
-            # levels deep — reads as a scenario somebody deleted. Every other route validates
-            # inside the store method it calls.
-            scenario_parts(requested)
-            if requested not in store.scenarios:
-                # `detail` as well as the slug, the same shape activating an unknown scenario uses.
-                return web.json_response(
-                    {
-                        "error": "unknown_scenario",
-                        "name": requested,
-                        "detail": f"no scenario named '{requested}' in this profile",
-                    },
-                    status=404,
-                )
-
-        # The active read is also the parameterless one, and it is not routed through a membership
-        # test: a store whose active scenario has gone heals itself inside `active_overrides`, and a
-        # lookup here would 404 that recovery instead of performing it.
-        if target_dev is not None and (requested is None or requested == target_dev.active_name):
-            active = True
-            sequence_states, answer_states = store.runtime_states(target_dev.udid)
-            sequences: dict[str, dict] = {state["id"]: state for state in sequence_states}
-            answers: dict[str, dict] = {state["id"]: state for state in answer_states}
-            # Read after the healing `active_overrides` may have done, so the name reported is the
-            # scenario these rules actually came from.
-            overrides = store.active_overrides(target_dev.udid)
-            name = target_dev.active_name
-        else:
-            # Null runtime, not zeroed. Cursors and answer counts belong to the scenario the proxy
-            # is serving; a browsed one has no run, and reporting `count: 0` would say it answered
-            # nothing when the truth is that nothing has asked it to.
-            assert requested is not None
-            active = False
-            name, overrides = requested, list(store.scenarios[requested].get("overrides") or [])
-            sequences, answers = {}, {}
-
-        def advance_on_rule(matcher: dict | None) -> str | None:
-            """The id of the rule whose `match` is this trigger, or None when no rule's is.
-
-            Here because it needs the whole scenario, which `describe_rewrite` does not receive.
-            Inactive rules count and the first in scenario order wins: this is trigger identity,
-            not which rule would answer.
-            """
-            if matcher is None:
-                return None  # `self`: no request advances it, so there is no rule to name
-            return next((o["id"] for o in overrides if rules.same_matcher(o.get("match"), matcher)), None)
-
-        def described(override: dict) -> dict:
-            rewrite = rules.describe_rewrite(override)
-            if rewrite["sequence"] is not None:
-                rewrite["sequence"]["advanceOnRule"] = advance_on_rule(rewrite["sequence"]["advanceOn"])
-            return rewrite
-
-        return web.json_response(
-            {
-                "scenario": name,
-                "active": active,
-                # From the keyed map, never by filtering `load_problems`: a file named
-                # `orders-outage.json: backup.json` leaves a line that begins exactly like a problem
-                # with `orders-outage`, and a client would blame a scenario that loaded whole.
-                "notWhole": list(store.scenarios_not_whole.get(name, [])),
-                "rules": [
-                    {
-                        **override,
-                        "rewrite": described(override),
-                        "answer": answers.get(override["id"]),
-                        # Not "sequence": that key already holds the rule's steps as written, and
-                        # overwriting it with the cursor would hand back a payload that claims to
-                        # carry the rule as stored while having dropped half of it.
-                        "sequenceState": sequences.get(override["id"]),
-                    }
-                    for override in overrides
-                ],
             }
         )
 

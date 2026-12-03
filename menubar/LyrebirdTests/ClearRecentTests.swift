@@ -7,36 +7,6 @@ extension AppTests {
     @MainActor
     struct ClearRecentTests {
         @Test
-        func trafficSelectionSurvivesReorderingWithoutRetargetingAReusedEventID() async throws {
-            try await withAppTestEnvironment {
-                let first = RecentEntry(
-                    id: "evt-1", time: "2026-01-01T12:00:00Z", method: "GET", path: "/api/orders", status: 200)
-                let newer = RecentEntry(
-                    id: "evt-2", time: "2026-01-01T12:00:01Z", method: "GET", path: "/api/orders", status: 500)
-                let restarted = RecentEntry(
-                    id: "evt-1", time: "2026-01-01T12:01:00Z", method: "GET", path: "/api/orders", status: 404)
-                #expect([newer, first].first { $0.selectionKey == first.selectionKey }?.status == 200)
-                #expect(first.selectionKey != restarted.selectionKey)
-                #expect(RecentEntry(method: "GET", path: "/api/orders", status: 200).selectionKey == nil)
-            }
-        }
-
-        @Test
-        func trafficRowIdentitySurvivesNewRequestsAndKeepsLegacyRowsDistinct() async throws {
-            try await withAppTestEnvironment {
-                let first = RecentEntry(
-                    id: "evt-1", time: "2026-01-01T12:00:00Z", method: "GET", path: "/api/orders", status: 200)
-                let newer = RecentEntry(
-                    id: "evt-2", time: "2026-01-01T12:00:01Z", method: "GET", path: "/api/orders", status: 500)
-                let legacy = RecentEntry(method: "GET", path: "/api/orders", status: 200)
-                let before = RecentTrafficItem.items([first])
-                let after = RecentTrafficItem.items([newer, first, legacy, legacy])
-                #expect(before[0].id == after[1].id)
-                #expect(Set(after.map(\.id)).count == after.count)
-            }
-        }
-
-        @Test
         func scenarioReadRejectsAnErrorEvenWhenTheBodyLooksLikeAList() async throws {
             try await withAppTestEnvironment {
                 StubURLProtocol.install { request in

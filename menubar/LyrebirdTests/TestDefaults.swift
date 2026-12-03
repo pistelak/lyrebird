@@ -9,7 +9,6 @@ import Testing
 enum TestDefaults {
     static let suiteName = "com.lyrebird.LyrebirdTests"
     static let ownedKeys = [Config.controlURLKey, Config.lyrebirdPathKey, Config.profilePathKey]
-    private static var userDockPreference: Bool?
     private static var userValues: [String: String?] = [:]
 
     static func userValue(forKey key: String) -> String? { userValues[key] ?? nil }
@@ -18,7 +17,6 @@ enum TestDefaults {
         let suite = try #require(UserDefaults(suiteName: suiteName), "Could not open the test preferences domain")
         userValues = Dictionary(
             uniqueKeysWithValues: ownedKeys.map { ($0, UserDefaults.standard.string(forKey: $0)) })
-        userDockPreference = UserDefaults.standard.object(forKey: Config.dockOnlyWhileWindowOpenKey) as? Bool
         suite.removePersistentDomain(forName: suiteName)
         Config.defaults = suite
     }
@@ -31,11 +29,7 @@ enum TestDefaults {
                 UserDefaults.standard.string(forKey: key) == userValues[key] ?? nil,
                 "Test changed the user's \(key) setting")
         }
-        #expect(
-            UserDefaults.standard.object(forKey: Config.dockOnlyWhileWindowOpenKey) as? Bool == userDockPreference,
-            "Test changed the user's Dock preference")
         userValues = [:]
-        userDockPreference = nil
     }
 }
 

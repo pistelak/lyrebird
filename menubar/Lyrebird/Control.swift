@@ -241,25 +241,28 @@ enum Control {
     /// returns would leave the menu in "profile unknown" with nothing to explain it.
     static let fingerprintTimeout = 15.0
 
-    /// The fingerprint of the profile the app is configured for, straight from the engine.
-    ///
-    /// It is `sha256(resolved profile dir)[:12]` in `config`, and it is the engine's to compute:
-    /// the app cannot even see which directory it is when the profile is unset and the engine
-    /// falls back to its own default. `status --json` prints the field whatever the proxy is
-    /// doing — it is config-derived, and the command exits 1 when not intercepting while still
-    /// printing the JSON — so a down or foreign proxy answers this question just as well.
-    static func fingerprint() async throws -> String {
+    /// Profile identity learned from one `lyrebird status --json` call.
+    struct ProfileInfo: Sendable, Equatable {
+        var fingerprint: String
+        var directory: String?
+    }
+
+    /// The fingerprint (and resolved directory) of the profile the app is configured for, straight
+    /// from the engine.
+    static func profileInfo() async throws -> ProfileInfo {
         guard let result = await lyrebird(["status", "--json"], within: fingerprintTimeout) else {
             throw ProfileUnknown(
                 reason: "`lyrebird status --json` did not answer within "
                     + "\(Int(fingerprintTimeout))s")
         }
-        return try fingerprint(from: result)
+        return try profileInfo(from: result)
+    }
+
+    static func fingerprint() async throws -> String {
+        try await profileInfo().fingerprint
     }
 
     /// Run a CLI command that only reads, giving up after `timeout`: nil when the timeout won.
-    /// Shared by the two reads the app makes on its own schedule — the profile lookup and the file
-    /// preview — so a launcher that never returns cannot hold either.
     private static func lyrebird(_ command: [String], within timeout: Double) async -> Result? {
         await withTaskGroup(of: Result?.self) { group -> Result? in
             group.addTask { await lyrebird(command) }
@@ -272,13 +275,6 @@ enum Control {
         }
     }
 
-    /// The profile's scenarios read from files, as `lyrebird scenario show` prints them. Nil when
-    /// the launcher did not answer in time; the caller decodes the rest, exit status included, since
-    /// the command prints its JSON — and the reason for a nonzero exit — either way.
-    static func preview() async -> Result? {
-        await lyrebird(["scenario", "show"], within: fingerprintTimeout)
-    }
-
     /// Everything from the first `{` to the last `}` of what a launcher printed, or nil when there
     /// is no such span. The launcher merges stderr into stdout, so a warning before or after the
     /// JSON is normal and is not a reason to report the payload as missing.
@@ -289,41 +285,84 @@ enum Control {
         return Data(output[start...end].utf8)
     }
 
-    /// The half of the lookup that decides what a finished `status --json` run means, kept apart
-    /// from the half that runs it so a test can put a real payload through the shipped path.
-    ///
-    /// The exit status is deliberately not consulted: `status` exits 1 whenever this profile is
-    /// not intercepting — proxy down, PAC off, another profile holding the port — and prints the
-    /// same config-derived `profileFingerprint` either way. Requiring 0 here would leave the menu
-    /// unable to name its own profile in exactly the situations it exists to explain.
-    static func fingerprint(from result: Result) throws -> String {
-        guard let fingerprint = fingerprint(fromStatusJSON: Data(result.output.utf8)) else {
+    static func profileInfo(from result: Result) throws -> ProfileInfo {
+        guard let info = profileInfo(fromStatusJSON: Data(result.output.utf8)) else {
             let output = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
             throw ProfileUnknown(
                 reason: output.isEmpty
                     ? "`lyrebird status --json` printed nothing"
                     : output)
         }
-        return fingerprint
+        return info
     }
 
-    /// Pulls `profileFingerprint` out of what `status --json` printed.
-    ///
-    /// Lenient about what surrounds the object: the launcher merges stderr into stdout, so a
-    /// warning printed before or after the JSON is normal and is not a reason to report the
-    /// profile as unknown. Everything from the first `{` to the last `}` is offered to the
-    /// decoder; nil means the field was not there, never a guess.
-    static func fingerprint(fromStatusJSON output: Data) -> String? {
+    static func profileInfo(fromStatusJSON output: Data) -> ProfileInfo? {
         guard let text = String(data: output, encoding: .utf8), let span = jsonSpan(in: text) else { return nil }
-        let object = try? JSONSerialization.jsonObject(with: span)
-        guard let fingerprint = (object as? [String: Any])?["profileFingerprint"] as? String,
-            !fingerprint.isEmpty
-        else { return nil }
-        return fingerprint
+        let object = (try? JSONSerialization.jsonObject(with: span)) as? [String: Any]
+        guard let fingerprint = object?["profileFingerprint"] as? String, !fingerprint.isEmpty else { return nil }
+        let directory = (object?["profile"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        return ProfileInfo(fingerprint: fingerprint, directory: directory)
     }
 
-    static func up() async -> Result {
-        await lyrebird(["up"])
+    static func fingerprint(from result: Result) throws -> String {
+        try profileInfo(from: result).fingerprint
+    }
+
+    static func fingerprint(fromStatusJSON output: Data) -> String? {
+        profileInfo(fromStatusJSON: output)?.fingerprint
+    }
+
+    static func upCommand(simulator: String? = nil) -> [String] {
+        if let simulator, !simulator.isEmpty { return ["up", "--simulator", simulator] }
+        return ["up"]
+    }
+
+    static func up(simulator: String? = nil) async -> Result {
+        await lyrebird(upCommand(simulator: simulator))
+    }
+
+    /// Booted iOS simulators currently available on this Mac, sorted stably by display name.
+    /// Read-only helper so the menu bar can offer a simulator picker when several are booted.
+    static func bootedSimulators() async -> [BootedSimulator] {
+        let result = await withTaskGroup(of: Result?.self) { group -> Result? in
+            group.addTask { await shell("/usr/bin/xcrun", ["simctl", "list", "devices", "booted", "-j"]) }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(5.0))
+                return nil
+            }
+            defer { group.cancelAll() }
+            return await group.next() ?? nil
+        }
+        guard let result, result.succeeded else { return [] }
+        return parseBootedSimulators(from: Data(result.output.utf8))
+    }
+
+    static func parseBootedSimulators(from data: Data) -> [BootedSimulator] {
+        // `Control.shell` merges stderr into stdout, so CoreSimulator warnings before or after the
+        // JSON must be stripped via `jsonSpan` just like `status --json`.
+        guard let text = String(data: data, encoding: .utf8),
+            let span = jsonSpan(in: text),
+            let root = (try? JSONSerialization.jsonObject(with: span)) as? [String: Any],
+            let runtimes = root["devices"] as? [String: [[String: Any]]]
+        else { return [] }
+        var found: [BootedSimulator] = []
+        for (runtime, devices) in runtimes {
+            // Only iOS runtimes: paired Apple Watch, tvOS or visionOS simulators cannot run the
+            // iOS app or share the iOS CA flow.
+            guard runtime.contains(".iOS-") || runtime.hasPrefix("iOS") else { continue }
+            for device in devices {
+                guard let state = device["state"] as? String, state == "Booted",
+                    let isAvailable = device["isAvailable"] as? Bool, isAvailable,
+                    let udid = device["udid"] as? String, !udid.isEmpty,
+                    let name = device["name"] as? String, !name.isEmpty
+                else { continue }
+                found.append(BootedSimulator(udid: udid, name: name))
+            }
+        }
+        return found.sorted { lhs, rhs in
+            let order = lhs.name.localizedCaseInsensitiveCompare(rhs.name)
+            return order == .orderedSame ? lhs.udid < rhs.udid : order == .orderedAscending
+        }
     }
 
     static func downCommand(simulator: String? = nil, all: Bool = false) -> [String] {
