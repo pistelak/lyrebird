@@ -302,6 +302,8 @@ def explain_match(
 
     problems: list[str] = []
     if scenario_name is not None:
+        if simulator_selector is not None:
+            api.effective_simulator(simulator_selector)
         scenario, problems = _offline_scenario(scenario_name)
         if scenario is None:
             # No ranking to show and no honest way to imply one — every rule in the file is absent,

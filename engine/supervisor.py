@@ -243,9 +243,9 @@ def up(bundle_id: str | None, no_relaunch: bool, use_name: str | None, simulator
         raise click.UsageError("--relaunch and --no-relaunch contradict each other: pass one.")
     if use_name is not None and not use_name.strip():
         raise click.UsageError("--use needs a scenario name.")
+    selector = api.effective_simulator(simulator_selector)
 
     _require_profile()
-    selector = api.effective_simulator(simulator_selector)
     sess = _session()
     sess.ensure_root()
     try:
@@ -908,8 +908,9 @@ def down(simulator_selector: str | None, all_devices: bool) -> None:
     several booted simulators attached, pass `--simulator <udid>` to detach yours (leaving the others
     intercepting) or `--all` to tear down the whole session.
     """
-    if all_devices and (simulator_selector or config.SIMULATOR_FROM_FLAG):
+    if all_devices and (simulator_selector is not None or config.SIMULATOR_FROM_FLAG):
         raise click.UsageError("--simulator and --all contradict each other: pass one.")
+    selector = None if all_devices else api.effective_simulator(simulator_selector)
     sess = _session()
     sess.ensure_root()
     try:
@@ -927,7 +928,7 @@ def down(simulator_selector: str | None, all_devices: bool) -> None:
             if all_devices:
                 code = _teardown(sess, journal)
             else:
-                code = _down_locked(sess, journal, api.effective_simulator(simulator_selector))
+                code = _down_locked(sess, journal, selector)
     except session.LockBusy as error:
         raise SystemExit(f"{ui.RED}{error}{ui.R}") from None
     if code:
@@ -998,6 +999,11 @@ def _down_locked(sess: session.Session, journal: SessionRecord, selector: str | 
         if remaining.devices:
             detached, reason = _detach_on_proxy(target.udid, port, profile_fingerprint=fingerprint)
             if not detached:
+                if len(remaining.devices) < len(other_devices.devices):
+                    try:
+                        sess.write(remaining.with_device(target))
+                    except OSError as error:
+                        _red(f"reaped shut-down simulator(s), but could not update the session journal ({error})")
                 _red(
                     f"could not detach {target} on the running proxy ({reason}) — "
                     f"the journal was kept; retry or run `lyrebird down --all`"

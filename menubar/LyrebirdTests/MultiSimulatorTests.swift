@@ -344,13 +344,20 @@ extension AppTests {
                 await model.selectDevice("SIM-B")
                 #expect(model.selectedDeviceUDID == "SIM-B")
 
-                // Transient timeout must not lose SIM-B or turn Clear into a global clear.
+                // Transient timeout must not lose SIM-B, clear browser selection, or turn Clear global.
+                let browser = RulesWindowController(model: model, restore: false)
+                browser.state.select(.recent)
+                browser.state.recentSelection = RecentEntry.Key(id: "2", time: "2026-01-01T12:00:01+00:00")
+                browser.render()
+
                 StubURLProtocol.install { request in
                     if request.url?.path == "/__mock__/health" { throw URLError(.timedOut) }
                     return (Stub.response(request, 200), Data(#"{"ok":true}"#.utf8))
                 }
                 await model.refresh()
+                browser.render()
                 #expect(model.selectedDeviceUDID == "SIM-B")
+                #expect(browser.state.recentSelection?.id == "2")
 
                 await model.clearRecent()
                 let deleteRequest = try #require(
@@ -362,7 +369,9 @@ extension AppTests {
                 // Recovery keeps SIM-B selected rather than resetting to first sorted SIM-A.
                 StubURLProtocol.install { request in MultiSimFixture.serve(request) }
                 await model.refresh()
+                browser.render()
                 #expect(model.selectedDevice?.udid == "SIM-B")
+                #expect(browser.state.recentSelection?.id == "2")
             }
         }
 

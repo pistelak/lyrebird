@@ -772,7 +772,8 @@ final class AppModel {
             }
             return
         }
-        let result = await Control.relaunch(bundleId: bundleId, simulator: selectedDevice?.udid)
+        let result = await Control.relaunch(
+            bundleId: bundleId, simulator: selectedDevice?.udid ?? selectedDeviceUDID)
         lastError = result.failure
     }
 }

@@ -135,19 +135,24 @@ final class RulesWindowController: NSWindowController {
     func render() {
         // Capture traffic even while showing rules; see trafficUpdatesAfterSwitchingFromRulesWithoutAnotherHealthChange.
         let content = BrowserContent(model: model)
-        let currentDevice = model.selectedDevice?.udid
-        if hasRenderedDeviceState, currentDevice != renderedDeviceUDID {
-            state.recentSelection = nil
-            if !state.showsRecent {
-                if let active = model.activeScenario {
-                    state.select(.scenario(active))
-                } else if let first = content.scenarios?.scenarios.first?.name {
-                    state.select(.scenario(first))
+        // Transient unreadable health reads retain `selectedDeviceUDID` in `AppModel`; ignore them
+        // here so a momentary poll timeout does not clear recent selection or jump scenarios.
+        if case .unreadable = model.healthRead {
+        } else {
+            let currentDevice = model.selectedDevice?.udid
+            if hasRenderedDeviceState, currentDevice != renderedDeviceUDID {
+                state.recentSelection = nil
+                if !state.showsRecent {
+                    if let active = model.activeScenario {
+                        state.select(.scenario(active))
+                    } else if let first = content.scenarios?.scenarios.first?.name {
+                        state.select(.scenario(first))
+                    }
                 }
             }
+            renderedDeviceUDID = currentDevice
+            hasRenderedDeviceState = true
         }
-        renderedDeviceUDID = currentDevice
-        hasRenderedDeviceState = true
         let snapshot: RulesSnapshot?
         if case .ok(let value) = content.rulesRead { snapshot = value } else { snapshot = nil }
         // A cold-opened preview browses its first scenario: there is no active one to start from,

@@ -275,6 +275,7 @@ def relaunch_cmd(bundle_id: str | None, simulator_selector: str | None) -> None:
 
     BUNDLEID defaults to `simBundleId` from the profile.
     """
+    selector = api.effective_simulator(simulator_selector)
     if not bundle_id:
         config.reload_profile()
     target = bundle_id or config.PROFILE.sim_bundle_id
@@ -284,7 +285,7 @@ def relaunch_cmd(bundle_id: str | None, simulator_selector: str | None) -> None:
         )
         raise SystemExit(1)
     try:
-        simulator = _bound_simulator(simulator_selector)
+        simulator = _bound_simulator(selector)
     except SimulatorError as error:
         click.echo(f"{ui.RED}✗ {error}{ui.R}")
         raise SystemExit(1) from None

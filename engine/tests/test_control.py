@@ -1315,3 +1315,52 @@ def test_device_header_isolates_two_simulators_and_unscoped_writes_refuse(profil
     assert health_unscoped["devices"]["SIM-B"]["activeScenario"] == "b"
     assert health_b["activeScenario"] == "b"
     assert browsed[0] == 200 and browsed[1]["active"] is False and browsed[1]["scenario"] == "b"
+
+
+def test_post_devices_validates_udid_and_scenario_before_touching_session_journal(profile, monkeypatch, tmp_path):
+    """Invalid UDIDs (`bad/udid`) and unsafe scenario names (`../evil`) must fail with 400
+    BEFORE `_sync_journal_device` can write a phantom device into `session.json`."""
+    import os
+
+    import ownership
+    import session
+
+    (profile / "profile.json").write_text('{"hosts": []}', encoding="utf-8")
+    config.reload_profile()
+    root = tmp_path / "session"
+    monkeypatch.setattr(session, "default_root", lambda: root)
+    sess = session.Session()
+    sess.ensure_root()
+    initial = ownership.SessionRecord(
+        version=ownership.SESSION_VERSION,
+        owner=ownership.Owner(config.CONTROL_PORT, config.PROFILE_FINGERPRINT, str(config.STATE_ROOT)),
+        service=ownership.ServiceRef("Wi-Fi", "en0"),
+        baseline=ownership.Pac("", False),
+        proxy=ownership.Ref(pid=os.getpid(), create_time=100.0),
+        devices=(ownership.Simulator("SIM-A", "iPhone A"),),
+    )
+    sess.write(initial)
+
+    subject = store.Store()
+    subject.attach_device("SIM-A", "iPhone A", "default")
+    app = control.make_app(subject, _meta)
+    headers = {"Host": config.CONTROL_HOST_HEADER, "Content-Type": "application/json"}
+
+    async def main():
+        async with TestClient(TestServer(app)) as client:
+            bad_udid = await client.post(
+                "/__mock__/devices",
+                data=json.dumps({"udid": "bad/udid", "name": "Bad"}),
+                headers=headers,
+            )
+            bad_scenario = await client.post(
+                "/__mock__/devices",
+                data=json.dumps({"udid": "SIM-B", "name": "iPhone B", "scenario": "../evil"}),
+                headers=headers,
+            )
+            return (bad_udid.status, await bad_udid.json()), (bad_scenario.status, await bad_scenario.json())
+
+    bad_udid, bad_scenario = asyncio.run(main())
+    assert bad_udid[0] == 400
+    assert bad_scenario[0] == 400 and bad_scenario[1]["error"] == "invalid_name"
+    assert sess.read() == initial, "invalid POST must never pollute session.json"

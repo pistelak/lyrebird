@@ -939,6 +939,8 @@ def test_down_simulator_over_dead_proxy_respects_foreign_pac_and_uncertain_ident
         ["--simulator", "   ", "down"],
         ["down", "--simulator", ""],
         ["down", "--simulator", "   "],
+        ["down", "--all", "--simulator", ""],
+        ["down", "--all", "--simulator", "   "],
     ],
 )
 def test_empty_or_whitespace_simulator_selector_is_refused_before_mutation(runner, monkeypatch, argv):
@@ -959,7 +961,8 @@ def test_empty_or_whitespace_simulator_selector_is_refused_before_mutation(runne
     result = runner.invoke(cli.cli, argv)
 
     assert result.exit_code == 2, result.output
-    assert "--simulator needs a device UDID or name" in result.output
+    expected_msg = "contradict" if "--all" in argv else "--simulator needs a device UDID or name"
+    assert expected_msg in result.output
     assert place.pac() == ours()
     assert place.journal().devices == (sim_a,)
     assert table.alive(proxy.pid)
@@ -1074,3 +1077,51 @@ def test_down_bounds_hung_simctl_boot_query_and_releases_session_lock(runner, mo
     # Session lock is released promptly after `down` finishes.
     with place.session.locked(timeout=0.1):
         pass
+
+
+def test_down_empty_simulator_is_refused_even_with_no_session(runner, monkeypatch):
+    """Empty `--simulator` must fail with usage error 2 before touching the session root or lock."""
+    world(monkeypatch, None)
+    result = runner.invoke(cli.cli, ["down", "--simulator", ""])
+    assert result.exit_code == 2
+    assert "--simulator needs a device UDID or name" in result.output
+
+
+def test_selective_down_persists_reaped_sibling_even_when_target_detach_fails(runner, monkeypatch):
+    """If `down --simulator A` reaps shut-down sibling C on the proxy and detaching A then fails,
+    C's removal must still be persisted to `session.json` so journal and proxy agree on (A, B)."""
+    import supervisor
+    from cli_doubles import fake_simctl
+    from ownership import Simulator
+
+    table = FakePsutil()
+    proxy = table.spawn_ref(config.CONTROL_PORT)
+    sim_a = Simulator("PHONE-A", "iPhone A")
+    sim_b = Simulator("PHONE-B", "iPhone B")
+    sim_c = Simulator("PHONE-C", "iPhone C")
+    place = world(
+        monkeypatch,
+        record(proxy, devices=(sim_a, sim_b, sim_c)),
+        services={"Wi-Fi": ("en0", ours())},
+        table=table,
+    )
+    fake_simctl(
+        monkeypatch,
+        [
+            {"udid": "PHONE-A", "name": "iPhone A", "state": "Booted"},
+            {"udid": "PHONE-B", "name": "iPhone B", "state": "Booted"},
+            {"udid": "PHONE-C", "name": "iPhone C", "state": "Shutdown"},
+        ],
+    )
+
+    def detach(udid, _port, **_kw):
+        if udid == "PHONE-C":
+            return True, None
+        return False, "connection reset"
+
+    monkeypatch.setattr(supervisor, "_detach_on_proxy", detach)
+
+    result = runner.invoke(cli.cli, ["down", "--simulator", "PHONE-A"])
+
+    assert result.exit_code == 1
+    assert {d.udid for d in place.journal().devices} == {"PHONE-A", "PHONE-B"}
