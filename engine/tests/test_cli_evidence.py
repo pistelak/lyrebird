@@ -98,7 +98,7 @@ SERVED = {
 
 def test_sequence_wait_succeeds_when_the_step_is_served(profile, runner, monkeypatch):
     monkeypatch.setattr(api, "_health", _health_over({}, {"serves": {"1": 1}}))
-    monkeypatch.setattr(api, "_get_json", lambda _path, timeout=2: [SERVED])
+    monkeypatch.setattr(api, "_get_json", lambda _path, timeout=2, **_kw: [SERVED])
     result = runner.invoke(cli.cli, ["sequence", "wait", "ovr_a", "--step", "1"])
     assert result.exit_code == 0
     assert "served step 1/2" in result.output
@@ -110,7 +110,7 @@ def test_sequence_wait_survives_the_serve_being_evicted_from_recent(profile, run
     traffic the serve's entry is gone before the next poll — and a wait reading only the traffic
     buffer timed out on something that happened. The counter in live state cannot be evicted."""
     monkeypatch.setattr(api, "_health", _health_over({}, {"serves": {"1": 1}}))
-    monkeypatch.setattr(api, "_get_json", lambda _path, timeout=2: [])
+    monkeypatch.setattr(api, "_get_json", lambda _path, timeout=2, **_kw: [])
     result = runner.invoke(cli.cli, ["sequence", "wait", "ovr_a", "--step", "1"])
     assert result.exit_code == 0
     assert "served step 1/2" in result.output
@@ -132,7 +132,7 @@ def test_sequence_wait_fails_fast_when_the_run_advances_past_the_step_without_se
     serves nothing. That wait can never be satisfied, and burning the rest of the timeout would
     blame the sequence for not serving rather than the traffic for advancing it."""
     monkeypatch.setattr(api, "_health", _health_over({}, {"nextStep": None, "exhausted": True}))
-    monkeypatch.setattr(api, "_get_json", lambda _path, timeout=2: [])
+    monkeypatch.setattr(api, "_get_json", lambda _path, timeout=2, **_kw: [])
     result = runner.invoke(cli.cli, ["sequence", "wait", "ovr_a", "--step", "1", "--timeout", "30"])
     assert result.exit_code == 1
     assert "advanced past step 1 without serving it" in result.output
@@ -143,7 +143,7 @@ def test_sequence_wait_survives_a_transient_health_failure(profile, runner, monk
     those are different claims, and the second one exits the wait."""
     responses = [_health_with()(), None, _health_with(serves={"1": 1})()]
     monkeypatch.setattr(api, "_health", lambda: responses.pop(0) if len(responses) > 1 else responses[0])
-    monkeypatch.setattr(api, "_get_json", lambda _path, timeout=2: [])
+    monkeypatch.setattr(api, "_get_json", lambda _path, timeout=2, **_kw: [])
     result = runner.invoke(cli.cli, ["sequence", "wait", "ovr_a", "--step", "1"])
     assert result.exit_code == 0
     assert "served step 1/2" in result.output
@@ -193,7 +193,7 @@ def test_sequence_wait_fails_fast_when_the_run_changes_mid_wait(profile, runner,
     """A reset mid-wait invalidates the baseline. Polling on regardless would burn the timeout and
     then blame the sequence for not serving."""
     monkeypatch.setattr(api, "_health", _health_over({}, {"runId": "r2"}))
-    monkeypatch.setattr(api, "_get_json", lambda _path, timeout=2: [])
+    monkeypatch.setattr(api, "_get_json", lambda _path, timeout=2, **_kw: [])
     result = runner.invoke(cli.cli, ["sequence", "wait", "ovr_a", "--step", "1"])
     assert result.exit_code == 1
     assert "was reset" in result.output
@@ -201,7 +201,7 @@ def test_sequence_wait_fails_fast_when_the_run_changes_mid_wait(profile, runner,
 
 def test_sequence_wait_fails_fast_when_the_rule_vanishes_mid_wait(profile, runner, monkeypatch):
     monkeypatch.setattr(api, "_health", _health_over({}, None))
-    monkeypatch.setattr(api, "_get_json", lambda _path, timeout=2: [])
+    monkeypatch.setattr(api, "_get_json", lambda _path, timeout=2, **_kw: [])
     result = runner.invoke(cli.cli, ["sequence", "wait", "ovr_a", "--step", "1"])
     assert result.exit_code == 1
     assert "was removed" in result.output
@@ -599,3 +599,241 @@ def test_prove_treats_a_reset_it_cannot_read_as_undrawn(profile, runner, monkeyp
     result = runner.invoke(cli.cli, ["prove", "ovr_a", "--", *touch])
     assert result.exit_code == 3, result.output
     assert not ran.exists()
+
+
+# MARK: - Per-simulator evidence scoping
+
+
+def test_assert_answered_with_run_reads_only_the_named_simulator(profile, runner, monkeypatch):
+    health = _health_payload(
+        activeScenario=None,
+        overrideCount=None,
+        sequences=None,
+        answers=None,
+        devices={
+            "SIM-A": {
+                "udid": "SIM-A",
+                "name": "iPhone A",
+                "activeScenario": "scen-a",
+                "overrideCount": 1,
+                "sequences": [],
+                "answers": [{"id": "ovr_a", "active": True, "count": 0, "runId": "run-a"}],
+            },
+            "SIM-B": {
+                "udid": "SIM-B",
+                "name": "iPhone B",
+                "activeScenario": "scen-b",
+                "overrideCount": 1,
+                "sequences": [],
+                "answers": [{"id": "ovr_a", "active": True, "count": 2, "runId": "run-b"}],
+            },
+        },
+    )
+    monkeypatch.setattr(api, "_health", lambda **_kw: health)
+
+    # SIM-B answered, SIM-A did not: asserting SIM-A fails with exit 1, asserting SIM-B passes.
+    res_a = runner.invoke(cli.cli, ["assert-answered", "ovr_a", "--run", "run-a", "--simulator", "SIM-A"])
+    assert res_a.exit_code == 1
+    res_b = runner.invoke(cli.cli, ["assert-answered", "ovr_a", "--run", "run-b", "--simulator", "SIM-B"])
+    assert res_b.exit_code == 0
+
+    # Omitting --simulator when 2 devices are attached, or naming a detached device, is exit 3 (unproven).
+    ambig = runner.invoke(cli.cli, ["assert-answered", "ovr_a", "--run", "run-a"])
+    assert ambig.exit_code == 3
+    detached = runner.invoke(cli.cli, ["assert-answered", "ovr_a", "--run", "run-a", "--simulator", "SIM-GONE"])
+    assert detached.exit_code == 3
+
+
+def test_prove_scopes_reset_and_assertion_to_the_named_simulator(profile, runner, monkeypatch):
+    sent_devices = []
+
+    def fake_control(path, method="GET", payload=None, timeout=3.0, *, device=None, port=None, unproven_exit=1):
+        sent_devices.append(device)
+        return {"scenario": "scen-a", "simulator": device or "SIM-A", "reset": {"ovr_a": "run-a"}}
+
+    health = _health_payload(
+        activeScenario=None,
+        answers=None,
+        sequences=None,
+        devices={
+            "SIM-A": {
+                "udid": "SIM-A",
+                "name": "iPhone A",
+                "activeScenario": "scen-a",
+                "overrideCount": 1,
+                "sequences": [],
+                "answers": [{"id": "ovr_a", "active": True, "count": 1, "runId": "run-a"}],
+            },
+            "SIM-B": {
+                "udid": "SIM-B",
+                "name": "iPhone B",
+                "activeScenario": "scen-b",
+                "overrideCount": 1,
+                "sequences": [],
+                "answers": [{"id": "ovr_a", "active": True, "count": 0, "runId": "run-b"}],
+            },
+        },
+    )
+    monkeypatch.setattr(api, "_control", fake_control)
+    monkeypatch.setattr(api, "_health", lambda **_kw: health)
+
+    res = runner.invoke(cli.cli, ["--simulator", "SIM-A", "prove", "ovr_a", "--", "true"])
+    assert res.exit_code == 0, res.output
+    assert sent_devices == ["SIM-A"]
+
+
+def test_prove_exits_3_on_truncated_reset_response(profile, runner, monkeypatch):
+    """An `IncompleteRead` while resetting is an assertion not made (exit 3), never a traceback."""
+    import http.client
+
+    def truncated(_request, _timeout=3.0):
+        raise http.client.IncompleteRead(b'{"reset":')
+
+    monkeypatch.setattr(api, "_open", truncated)
+    res = runner.invoke(cli.cli, ["prove", "ovr_a", "--", "true"])
+    assert res.exit_code == 3
+    assert "the action did not run" in res.output
+
+
+def test_scoped_commands_refuse_legacy_proxy_before_any_side_effect(profile, runner, monkeypatch, tmp_path):
+    """Finding #1: a legacy proxy omits `devices` from `/health` and ignores `X-Lyrebird-Device`.
+    Scoped `use`, `reset`, and `prove` (via `--simulator` or `LYREBIRD_SIMULATOR`) must refuse
+    before mutating global state or running `prove`'s action; unscoped legacy use still works."""
+    import json
+    import urllib.parse
+
+    state = {"active": "default", "run_id": "run-orig", "mutations": []}
+
+    class _Resp:
+        def __init__(self, body):
+            self._body = json.dumps(body).encode()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+        def read(self):
+            return self._body
+
+    def legacy_open(req, timeout=3.0):
+        path = urllib.parse.urlsplit(req.full_url).path
+        method = req.get_method()
+        # Same-profile legacy proxy: reports profileFingerprint, omits `devices`, ignores X-Lyrebird-Device.
+        if path == "/__mock__/health":
+            return _Resp(
+                {
+                    "ok": True,
+                    "pid": 1,
+                    "profileFingerprint": config.PROFILE_FINGERPRINT,
+                    "activeScenario": state["active"],
+                    "overrideCount": 1,
+                    "scenarios": ["default", "outage"],
+                    "sequences": [],
+                    "answers": [{"id": "ovr_a", "active": True, "count": 0, "runId": state["run_id"]}],
+                }
+            )
+        if path == "/__mock__/scenarios/active" and method == "PUT":
+            body = json.loads(req.data.decode())
+            state["mutations"].append(("use", body["name"]))
+            state["active"] = body["name"]
+            return _Resp({"active": state["active"]})
+        if path == "/__mock__/reset" and method == "POST":
+            state["mutations"].append(("reset",))
+            state["run_id"] = "run-new"
+            return _Resp({"scenario": state["active"], "reset": {"ovr_a": state["run_id"]}})
+        raise AssertionError(f"unexpected legacy request: {method} {path}")
+
+    monkeypatch.setattr(api, "_open", legacy_open)
+    marker = tmp_path / "action-ran"
+
+    # Explicit `--simulator` on `use`, `reset`, `prove`
+    res_use = runner.invoke(cli.cli, ["use", "outage", "--simulator", "SIM-A"])
+    assert res_use.exit_code == 1
+    assert "does not support per-simulator state" in res_use.output
+
+    res_reset = runner.invoke(cli.cli, ["reset", "ovr_a", "--simulator", "SIM-A"])
+    assert res_reset.exit_code == 1
+    assert "does not support per-simulator state" in res_reset.output
+
+    res_prove = runner.invoke(
+        cli.cli,
+        ["prove", "ovr_a", "--simulator", "SIM-A", "--", "touch", str(marker)],
+    )
+    assert res_prove.exit_code == 3
+    assert not marker.exists(), "prove must not execute its action against a legacy proxy"
+
+    # Also rejected via `LYREBIRD_SIMULATOR`
+    monkeypatch.setenv("LYREBIRD_SIMULATOR", "SIM-A")
+    config.configure(str(profile))
+    res_env_use = runner.invoke(cli.cli, ["use", "outage"])
+    assert res_env_use.exit_code == 1
+    res_env_prove = runner.invoke(cli.cli, ["prove", "ovr_a", "--", "touch", str(marker)])
+    assert res_env_prove.exit_code == 3
+    assert not marker.exists()
+
+    assert state["active"] == "default"
+    assert state["run_id"] == "run-orig"
+    assert state["mutations"] == []
+
+    # Unscoped legacy use still succeeds.
+    monkeypatch.delenv("LYREBIRD_SIMULATOR")
+    config.configure(str(profile))
+    res_unscoped = runner.invoke(cli.cli, ["use", "outage"])
+    assert res_unscoped.exit_code == 0, res_unscoped.output
+    assert state["active"] == "outage"
+
+
+def test_assert_answered_pins_udid_across_polls_when_selected_by_name(profile, runner, monkeypatch):
+    """Finding #6: `assert-answered --simulator Phone --timeout N` without `--run` must pin the
+    UDID resolved on poll 1 so a second device inheriting the name 'Phone' cannot satisfy it."""
+    import evidence
+
+    polls = [
+        _health_payload(
+            activeScenario=None,
+            answers=None,
+            sequences=None,
+            devices={
+                "SIM-A": {
+                    "udid": "SIM-A",
+                    "name": "Phone",
+                    "activeScenario": "default",
+                    "overrideCount": 1,
+                    "sequences": [],
+                    "answers": [{"id": "ovr_a", "active": True, "count": 0, "runId": "r-a"}],
+                }
+            },
+        ),
+        _health_payload(
+            activeScenario=None,
+            answers=None,
+            sequences=None,
+            devices={
+                "SIM-B": {
+                    "udid": "SIM-B",
+                    "name": "Phone",
+                    "activeScenario": "default",
+                    "overrideCount": 1,
+                    "sequences": [],
+                    "answers": [{"id": "ovr_a", "active": True, "count": 1, "runId": "r-b"}],
+                }
+            },
+        ),
+    ]
+    seen = {"i": 0}
+
+    def next_health(**_kw):
+        idx = min(seen["i"], len(polls) - 1)
+        seen["i"] += 1
+        return polls[idx]
+
+    monkeypatch.setattr(api, "_health", next_health)
+    monkeypatch.setattr(evidence.time, "sleep", lambda _s: None)
+
+    result = runner.invoke(cli.cli, ["assert-answered", "ovr_a", "--simulator", "Phone", "--timeout", "5"])
+
+    assert result.exit_code == 1
+    assert "SIM-A" in result.output
+    assert "not attached" in result.output

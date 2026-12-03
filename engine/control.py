@@ -17,16 +17,29 @@ running state of profile A, which holds the control port.
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Any, Literal
 
 from aiohttp import web
 from aiohttp.typedefs import Handler
 
 import config
+import ownership
 import rules
-from store import ReloadRefused, Store, UnsafeName, scenario_parts
+import session
+from store import (
+    DeviceAlreadyAttached,
+    DeviceRequired,
+    ReloadRefused,
+    Store,
+    UnknownDevice,
+    UnknownScenario,
+    UnsafeName,
+    scenario_parts,
+)
 
 _BODY_METHODS = ("POST", "PUT", "PATCH", "DELETE")
 
@@ -35,7 +48,42 @@ _BODY_METHODS = ("POST", "PUT", "PATCH", "DELETE")
 # *other* profile's proxy holds the port, and that cross-profile recovery is the whole reason `down`
 # works after a crash. `/proxy.pac` is fetched by macOS, which knows nothing about profiles.
 _PROFILE_HEADER = "X-Lyrebird-Profile"
+_DEVICE_HEADER = "X-Lyrebird-Device"
+_JOURNAL_MANAGED_HEADER = "X-Lyrebird-Journal-Managed"
 _UNSCOPED_PATHS = frozenset({"/__mock__/health", "/proxy.pac"})
+_JOURNAL_SYNC_TIMEOUT = 2.0
+
+
+def _sync_journal_device(action: Literal["attach", "detach"], udid: str, name: str = "") -> str | None:
+    """Mirror a direct API device attach/detach into `session.json` when this proxy owns it.
+
+    Skipped when the CLI sets `X-Lyrebird-Journal-Managed: 1` (the CLI already holds the session
+    lock and updates `session.json` itself). Returns None on success or when no matching session
+    journal exists; returns an error string if our journal could not be locked or written.
+    """
+    sess = session.Session()
+    if not sess.journal_path.exists():
+        return None
+    try:
+        with sess.locked(timeout=_JOURNAL_SYNC_TIMEOUT):
+            journal = sess.read()
+            if not isinstance(journal, ownership.SessionRecord):
+                return None
+            if (
+                journal.proxy.pid != os.getpid()
+                or journal.owner.control_port != config.CONTROL_PORT
+                or journal.owner.profile_fingerprint != config.PROFILE_FINGERPRINT
+            ):
+                return None
+            if action == "attach":
+                updated = journal.with_device(ownership.Simulator(udid, name))
+            else:
+                updated = journal.without_devices([udid])
+            if updated != journal:
+                sess.write(updated)
+            return None
+    except (session.LockBusy, OSError) as error:
+        return str(error)
 
 
 def _allowed_hosts() -> set[str]:
@@ -81,10 +129,32 @@ async def _guard(request: web.Request, handler: Handler) -> web.StreamResponse:
         response = await handler(request)
     except UnsafeName as error:
         return web.json_response({"error": "invalid_name", "detail": str(error)}, status=400)
+    except UnknownDevice as error:
+        return web.json_response({"error": "unknown_device", "detail": str(error)}, status=404)
+    except DeviceRequired as error:
+        return web.json_response({"error": "device_required", "detail": str(error)}, status=409)
+    except DeviceAlreadyAttached as error:
+        return web.json_response({"error": "device_already_attached", "detail": str(error)}, status=409)
+    except UnknownScenario as error:
+        return web.json_response({"error": "unknown_scenario", "detail": str(error)}, status=404)
     except ValueError as error:  # rules.ValidationError and friends
         return web.json_response({"error": "invalid_payload", "detail": str(error)}, status=400)
 
     return response
+
+
+def _requested_device(request: web.Request) -> str | None:
+    """The simulator UDID named by `X-Lyrebird-Device`, or None when omitted.
+
+    An empty header is refused (400) rather than treated as omitted, mirroring `X-Lyrebird-Profile`.
+    """
+    raw = request.headers.get(_DEVICE_HEADER)
+    if raw is None:
+        return None
+    clean = raw.strip()
+    if not clean:
+        raise ValueError(f"{_DEVICE_HEADER} header must not be empty")
+    return clean
 
 
 async def _safe_json(request: web.Request) -> dict:
@@ -107,9 +177,17 @@ async def _safe_json(request: web.Request) -> dict:
 MetaProvider = Callable[[], Awaitable[dict[str, Any]]]
 
 
-def make_app(store: Store, meta_provider: MetaProvider) -> web.Application:
+def make_app(
+    store: Store,
+    meta_provider: MetaProvider,
+    *,
+    on_detach: Callable[[str], None] | None = None,
+) -> web.Application:
     app = web.Application(middlewares=[_guard])
     routes = web.RouteTableDef()
+    # Serialise device attach/detach across `await asyncio.to_thread(_sync_journal_device, ...)` so
+    # concurrent POST/DELETE /__mock__/devices calls cannot interleave journal writes with store edits.
+    device_lock = asyncio.Lock()
 
     # MARK: - PAC
 
@@ -117,21 +195,90 @@ def make_app(store: Store, meta_provider: MetaProvider) -> web.Application:
     async def pac(_request: web.Request) -> web.StreamResponse:
         return web.Response(text=config.pac_contents(), content_type="application/x-ns-proxy-autoconfig")
 
+    # MARK: - Attached devices
+
+    @routes.get("/__mock__/devices")
+    async def devices_list(_request: web.Request) -> web.StreamResponse:
+        return web.json_response({"devices": list(store.device_summaries().values())})
+
+    @routes.post("/__mock__/devices")
+    async def devices_attach(request: web.Request) -> web.StreamResponse:
+        body = await _safe_json(request)
+        udid = body.get("udid")
+        name = body.get("name")
+        scenario = body.get("scenario")
+        if not isinstance(udid, str) or not udid.strip():
+            return web.json_response({"error": "udid_required", "detail": "simulator udid is required"}, status=400)
+        if not isinstance(name, str) or not name.strip():
+            return web.json_response({"error": "name_required", "detail": "simulator name is required"}, status=400)
+        if scenario is not None and (not isinstance(scenario, str) or not scenario):
+            return web.json_response({"error": "name_required", "detail": "scenario name must be a string"}, status=400)
+        clean_udid = Store._validate_udid(udid.strip())
+        clean_name = name.strip()
+        target_scenario = scenario or "default"
+        scenario_parts(target_scenario)
+        journal_managed = request.headers.get(_JOURNAL_MANAGED_HEADER) == "1"
+        async with device_lock:
+            if clean_udid in store.devices:
+                raise DeviceAlreadyAttached(f"simulator '{clean_udid}' is already attached")
+            if target_scenario not in store.scenarios:
+                raise UnknownScenario(f"no scenario named '{target_scenario}' in this profile")
+            if not journal_managed:
+                sync_error = await asyncio.to_thread(_sync_journal_device, "attach", clean_udid, clean_name)
+                if sync_error is not None:
+                    return web.json_response(
+                        {"error": "session_busy", "detail": f"could not update session journal: {sync_error}"},
+                        status=503,
+                    )
+            try:
+                state = store.attach_device(clean_udid, clean_name, target_scenario)
+            except UnknownScenario:
+                if not journal_managed:
+                    await asyncio.to_thread(_sync_journal_device, "detach", clean_udid)
+                raise
+            return web.json_response({"udid": state.udid, "name": state.name, "activeScenario": state.active_name})
+
+    @routes.delete("/__mock__/devices/{udid}")
+    async def devices_detach(request: web.Request) -> web.StreamResponse:
+        udid = request.match_info["udid"]
+        journal_managed = request.headers.get(_JOURNAL_MANAGED_HEADER) == "1"
+        async with device_lock:
+            if udid not in store.devices:
+                raise UnknownDevice(f"simulator '{udid}' is not attached to this proxy")
+            if not journal_managed:
+                sync_error = await asyncio.to_thread(_sync_journal_device, "detach", udid)
+                if sync_error is not None:
+                    return web.json_response(
+                        {"error": "session_busy", "detail": f"could not update session journal: {sync_error}"},
+                        status=503,
+                    )
+            state = store.detach_device(udid)
+            if on_detach is not None:
+                on_detach(state.udid)
+            return web.json_response({"detached": state.udid, "remaining": list(store.devices.keys())})
+
     # MARK: - Health / status
 
     @routes.get("/__mock__/health")
-    async def health(_request: web.Request) -> web.StreamResponse:
+    async def health(request: web.Request) -> web.StreamResponse:
         # Awaited *before* the store is read, not inline below. The provider observes the network
         # off this loop, so it suspends — and a scenario switch landing in that gap would pair
         # counters from the scenario before it with meta from after, a snapshot describing no
         # moment that ever existed. Everything after this line is synchronous.
         meta = await meta_provider()
-        sequences, answers = store.runtime_states()
+        requested = _requested_device(request)
+        devices = store.device_summaries()
+        if requested is not None:
+            selected = devices.get(requested)
+        elif len(devices) == 1:
+            selected = next(iter(devices.values()))
+        else:
+            selected = None
         return web.json_response(
             {
                 "ok": True,
-                "activeScenario": store.active_name,
-                "overrideCount": len(store.active_overrides()),
+                "activeScenario": None if selected is None else selected["activeScenario"],
+                "overrideCount": None if selected is None else selected["overrideCount"],
                 "scenarios": list(store.scenarios.keys()),
                 # What did *not* load, so a caller can tell "this scenario is here" from "this scenario
                 # is here whole". A scenario whose invalid overrides were dropped, and a malformed
@@ -149,10 +296,11 @@ def make_app(store: Store, meta_provider: MetaProvider) -> web.Application:
                 "scenariosNotWhole": store.scenarios_not_whole,
                 # Files whose metadata changed, or that appeared or vanished, since the proxy read them.
                 "staleScenarioFiles": store.stale_files(),
-                "sequences": sequences,
+                "sequences": None if selected is None else selected["sequences"],
                 # Named for what it holds, not for the objects it describes: `overrides` would read as
                 # the rules themselves, which is what GET /overrides returns.
-                "answers": answers,
+                "answers": None if selected is None else selected["answers"],
+                "devices": devices,
                 **meta,
             }
         )
@@ -174,6 +322,7 @@ def make_app(store: Store, meta_provider: MetaProvider) -> web.Application:
         otherwise be split by a suspension, pairing one scenario's rules with another's counters. The
         handler stays synchronous and every row describes the same moment.
         """
+        device = _requested_device(request)
         requested = request.query.get("scenario")
         if requested is not None:
             # Checked before the lookup below, which would report an empty name as an unknown
@@ -197,22 +346,32 @@ def make_app(store: Store, meta_provider: MetaProvider) -> web.Application:
                     status=404,
                 )
 
+        # Resolve which device's runtime applies: parameterless always needs one (single-device
+        # default or explicit `X-Lyrebird-Device`); browsing a named scenario only binds to a
+        # device when one was named or when exactly one is attached.
+        target_dev = (
+            store.resolve_device(device)
+            if (requested is None or device is not None or len(store.devices) == 1)
+            else None
+        )
+
         # The active read is also the parameterless one, and it is not routed through a membership
         # test: a store whose active scenario has gone heals itself inside `active_overrides`, and a
         # lookup here would 404 that recovery instead of performing it.
-        if requested is None or requested == store.active_name:
+        if target_dev is not None and (requested is None or requested == target_dev.active_name):
             active = True
-            sequence_states, answer_states = store.runtime_states()
+            sequence_states, answer_states = store.runtime_states(target_dev.udid)
             sequences: dict[str, dict] = {state["id"]: state for state in sequence_states}
             answers: dict[str, dict] = {state["id"]: state for state in answer_states}
             # Read after the healing `active_overrides` may have done, so the name reported is the
             # scenario these rules actually came from.
-            overrides = store.active_overrides()
-            name = store.active_name
+            overrides = store.active_overrides(target_dev.udid)
+            name = target_dev.active_name
         else:
             # Null runtime, not zeroed. Cursors and answer counts belong to the scenario the proxy
             # is serving; a browsed one has no run, and reporting `count: 0` would say it answered
             # nothing when the truth is that nothing has asked it to.
+            assert requested is not None
             active = False
             name, overrides = requested, list(store.scenarios[requested].get("overrides") or [])
             sequences, answers = {}, {}
@@ -258,19 +417,19 @@ def make_app(store: Store, meta_provider: MetaProvider) -> web.Application:
         )
 
     @routes.get("/__mock__/recent")
-    async def recent(_request: web.Request) -> web.StreamResponse:
-        return web.json_response(store.recent_list())
+    async def recent(request: web.Request) -> web.StreamResponse:
+        return web.json_response(store.recent_list(_requested_device(request)))
 
     @routes.delete("/__mock__/recent")
-    async def clear_recent(_request: web.Request) -> web.StreamResponse:
-        store.clear_recent()
+    async def clear_recent(request: web.Request) -> web.StreamResponse:
+        store.clear_recent(_requested_device(request))
         return web.json_response({"ok": True})
 
     # MARK: - Overrides (read the active scenario)
 
     @routes.get("/__mock__/overrides")
-    async def overrides_list(_request: web.Request) -> web.StreamResponse:
-        return web.json_response(store.active_overrides())
+    async def overrides_list(request: web.Request) -> web.StreamResponse:
+        return web.json_response(store.active_overrides(_requested_device(request)))
 
     # MARK: - Run state
 
@@ -280,6 +439,7 @@ def make_app(store: Store, meta_provider: MetaProvider) -> web.Application:
 
         No body resets every rule; {"id": ...} resets one.
         """
+        device = _requested_device(request)
         body = await _safe_json(request)
         override_id = body.get("id")
         if override_id is not None and (not isinstance(override_id, str) or not override_id):
@@ -287,7 +447,7 @@ def make_app(store: Store, meta_provider: MetaProvider) -> web.Application:
             # raise TypeError, which `_guard` does not translate — it catches ValueError — so a
             # caller sending {"id": []} would get a 500 describing nothing.
             return web.json_response({"error": "id_must_be_a_non_empty_string"}, status=400)
-        result = store.reset_runtime(override_id)
+        result = store.reset_runtime(override_id, device=device)
         if result is None:
             return web.json_response({"error": "unknown_override", "id": override_id}, status=404)
         return web.json_response(result)
@@ -295,32 +455,35 @@ def make_app(store: Store, meta_provider: MetaProvider) -> web.Application:
     # MARK: - Scenarios
 
     @routes.get("/__mock__/scenarios")
-    async def scenarios_list(_request: web.Request) -> web.StreamResponse:
-        return web.json_response(store.list_scenarios())
+    async def scenarios_list(request: web.Request) -> web.StreamResponse:
+        return web.json_response(store.list_scenarios(_requested_device(request)))
 
     @routes.put("/__mock__/scenarios/active")
     async def scenarios_activate(request: web.Request) -> web.StreamResponse:
+        device = _requested_device(request)
         body = await _safe_json(request)
         name = body.get("name")
         if not isinstance(name, str) or not name:
             return web.json_response({"error": "name_required"}, status=400)
-        if not store.set_active(name):
+        if not store.set_active(name, device=device):
             # `detail` as well as the slug: the CLI prints `detail` when there is one, and
             # "unknown_scenario" on its own names the category without naming the mistake.
             return web.json_response(
                 {"error": "unknown_scenario", "name": name, "detail": f"no scenario named '{name}' in this profile"},
                 status=404,
             )
-        return web.json_response({"active": store.active_name})
+        state = store.resolve_device(device)
+        return web.json_response({"active": state.active_name, "simulator": state.udid})
 
     @routes.post("/__mock__/scenarios/reload")
     async def scenarios_reload(request: web.Request) -> web.StreamResponse:
+        device = _requested_device(request)
         body = await _safe_json(request)
         use = body.get("use")
         if use is not None and (not isinstance(use, str) or not use):
             return web.json_response({"error": "name_required"}, status=400)
         try:
-            return web.json_response(store.reload_scenarios(use))
+            return web.json_response(store.reload_scenarios(use, device=device))
         except ReloadRefused as error:
             # 409 with the problems listed: the profile on disk is not one this engine will serve,
             # and the caller has to fix a file. `detail` is what the CLI prints.
@@ -333,8 +496,13 @@ def make_app(store: Store, meta_provider: MetaProvider) -> web.Application:
     return app
 
 
-async def start(store: Store, meta_provider: MetaProvider) -> web.AppRunner:
-    app = make_app(store, meta_provider)
+async def start(
+    store: Store,
+    meta_provider: MetaProvider,
+    *,
+    on_detach: Callable[[str], None] | None = None,
+) -> web.AppRunner:
+    app = make_app(store, meta_provider, on_detach=on_detach)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, config.CONTROL_HOST, config.CONTROL_PORT)

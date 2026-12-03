@@ -115,16 +115,23 @@ dead port until `lyrebird down` runs. `down` restores only what it can still pro
 session's: a PAC somebody else has since set is never overwritten — it prints the recorded settings,
 keeps the journal and exits 1. There is no idle self-shutdown.
 
-There is one session per user, so a second `up` is refused while a journal exists — even this
-profile's. To put a different scenario in front of the app on a running session:
-`lyrebird use NAME && lyrebird relaunch`. A default route that has moved to another network service
-is `lyrebird down && lyrebird up`, which restores the old service before anything takes the new one.
+There is one PAC-owning session per user, shared across simulators on the **same profile**. The
+first `up` starts the proxy and installs the PAC; a later `up --simulator Y` on the same profile
+attaches `Y` to the running proxy; `down --simulator X` detaches `X` and the last detach (or
+`down --all`) stops the proxy and restores the previous settings. A second `up` for a *different*
+profile, or for a simulator that is already attached, is refused. To put a different scenario in
+front of an already-attached simulator: `lyrebird use NAME && lyrebird relaunch` (passing
+`--simulator X` when more than one is attached). A default route that has moved to another network
+service is `lyrebird down --all && lyrebird up`, which restores the old service before anything
+takes the new one.
 
 After `up`, **relaunch the simulator app** — URLSession caches the proxy config it saw at launch —
 or set `simBundleId` in the profile and Lyrebird relaunches it for you. `up --use NAME` selects the
 scenario and rewinds its sequences *before* that relaunch, and launches nothing at all if `NAME`
 does not exist, did not load whole, or the running proxy is too old to say which of the two it is:
-it says so, exits 1, and leaves the proxy running for you to `down`. `--no-relaunch` hands the
+it says so, unwinds what it set up (for a second-simulator attach, detaching only that simulator
+without touching siblings; if cleanup is reported incomplete, retry with
+`lyrebird down --simulator <udid>`), and exits 1. `--no-relaunch` hands the
 launch to the caller — a UI-test runner that starts the app itself — suppressing both the relaunch
 and the reminder to do one by hand; it cannot be combined with `--relaunch BUNDLE`.
 
@@ -137,25 +144,28 @@ relaunching the app are one command, and what to do when something else owns the
 
 ### Which simulator
 
-`up` takes `--simulator UDID-OR-NAME`, and that device gets the CA and the relaunch.
-Without it, the single booted simulator is used; with several booted and no choice made,
-`up` **refuses and lists them** rather than pass simctl's `booted` keyword, which — per
-`simctl help` — "will choose one of them" without saying which. A UI-test runner that already
-picked a device should pass the same UDID here. `status --json` reports the device the last `up`
-used as `simulator`, and `lyrebird relaunch [BUNDLEID]` relaunches
-the app on it (`--simulator` overrides; that is the command the menu-bar app's Relaunch runs).
+`up` — and every device-scoped command (`use`, `reset`, `prove`, `assert-answered`, `sequence
+wait`, `recent`, `relaunch`, `status`, `down`) — takes `--simulator UDID-OR-NAME` (or top-level
+`--simulator`, or `LYREBIRD_SIMULATOR`). Without it, a single booted/attached simulator is used;
+with several booted and no choice made, `up` **refuses and lists them** rather than pass simctl's
+`booted` keyword, which — per `simctl help` — "will choose one of them" without saying which.
+`status --json` lists all attached simulators under `devices` (and reports the sole or selected
+device under `simulator`), and `lyrebird relaunch [BUNDLEID]` relaunches the app on that device.
 
 Names and UDIDs must match exactly and in full (`iPhone 17 Pro`, not `iPhone 17`). A device that
 is absent or shut down is reported as such and the command exits non-zero — nothing falls back to
 another device. Name a usable iOS simulator: a device that cannot serve one fails at CA trust or
-at the launch, and either unwinds `up`.
+at the launch, and either unwinds only that device's attach (or the whole `up` if it was the first).
 
-**This is not traffic isolation.** The PAC is installed on a *network service* and scoped by
-*hostname*, so every simulator on the Mac, and the Mac itself, routes the profile's hosts through
-the proxy. `--simulator` decides where the CA is trusted and which app is relaunched, nothing
-more. Devices that already trust the CA — including one an earlier `up` selected, because
-switching devices does not untrust anything — go on receiving mocked responses; devices that
-never trusted it fail TLS on those hosts instead.
+**Per-simulator attribution and passthrough.** The PAC is installed once on the active network
+service and scoped by hostname, while the addon attributes each client TCP connection once in
+`client_connected` by resolving its socket to a descendant of an attached simulator's `launchd_sim`
+process. Each attached simulator keeps its own active scenario, sequence cursors, answer counts and
+run ids in the `Store`. Any connection that maps to no attached simulator — the Mac's own tools,
+unattached simulators, or a lookup failure — is never answered from another device's scenario:
+HTTPS connections are blind-tunnelled (`ignore_connection = True`) so they receive the real
+upstream TLS certificate without errors, HTTP connections pass through unmodified, and intercepted
+hosts are recorded in `/__mock__/recent` with `unattributed` set so missing answers can be diagnosed.
 
 ## Ports
 
@@ -170,8 +180,16 @@ and what the PAC advertises — those are deliberately separate settings.
 
 ## Admin API (`/__mock__/*`)
 
-- `DELETE /recent` clears the traffic history only; rules, sequence cursors, answer counts and run IDs
-  are preserved. New traffic appears normally and event IDs are not reused.
+Device-scoped routes accept `X-Lyrebird-Device: <udid>` (mirroring `X-Lyrebird-Profile`). When
+omitted, a single attached simulator is resolved automatically; with zero or multiple simulators
+attached, unscoped device-specific calls return **409** `device_required` and an unknown UDID
+returns **404** `unknown_device`.
+
+- `GET /devices` · `POST /devices` (`{"udid", "name", "scenario"?}`) · `DELETE /devices/{udid}` —
+  list, attach and detach simulators on the running proxy
+- `DELETE /recent` clears the traffic history (scoped to `X-Lyrebird-Device` when provided); rules,
+  sequence cursors, answer counts and run IDs are preserved. New traffic appears normally and event
+  IDs are not reused.
 - `GET /health` (reports `intercepting` / `proxyUp` / `pacEnabled` / `simBundleId` / `scenarios` /
   `sequences` / `answers` / `loadProblems` / `scenariosNotWhole`, and `pacError` when the PAC could
   not be read — `intercepting` is then unproven, not off — and `journalError` when the session

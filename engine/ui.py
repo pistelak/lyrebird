@@ -41,11 +41,15 @@ def _banner(health: dict | None, service: str | None, intercepting: bool) -> Non
         click.echo(f"{DIM}⚪ proxy not reachable{R}")
         return
     if intercepting:
-        click.echo(
-            f"{BOLD}{RED}🔴 INTERCEPT ACTIVE{R}  "
-            f"scenario {BOLD}{health['activeScenario']}{R} · "
-            f"{health['overrideCount']} override(s) · proxy :{health['proxyPort']} · PAC on {service}"
-        )
+        active = health.get("activeScenario")
+        devices = health.get("devices") if isinstance(health.get("devices"), dict) else None
+        if active is not None:
+            detail = f"scenario {BOLD}{active}{R} · {health.get('overrideCount', 0)} override(s)"
+        elif devices:
+            detail = f"{len(devices)} simulator(s) attached"
+        else:
+            detail = "no simulator attached"
+        click.echo(f"{BOLD}{RED}🔴 INTERCEPT ACTIVE{R}  {detail} · proxy :{health['proxyPort']} · PAC on {service}")
     else:
         click.echo(
             f"{BOLD}{YELLOW}🟠 PROXY UP BUT NOT INTERCEPTING{R} — PAC is disabled/not ours. "

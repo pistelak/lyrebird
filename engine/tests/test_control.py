@@ -28,7 +28,15 @@ async def _meta():
     return {"proxyUp": True}
 
 
-def call(profile, method, path, *, headers=None, json_body=None, raw_body=None, content_type=None, prepare=None):
+def _store_with_device(udid="SIM-1", name="iPhone 17 Pro"):
+    subject = store.Store()
+    subject.attach_device(udid, name)
+    return subject
+
+
+def call(
+    profile, method, path, *, headers=None, json_body=None, raw_body=None, content_type=None, prepare=None, attach=True
+):
     """One request against a fresh control app on a throwaway profile.
 
     TestClient is already an async context manager, so there is no start/close bookkeeping to
@@ -36,7 +44,7 @@ def call(profile, method, path, *, headers=None, json_body=None, raw_body=None, 
     """
     (profile / "profile.json").write_text('{"hosts": []}', encoding="utf-8")
     config.reload_profile()
-    subject = store.Store()
+    subject = _store_with_device() if attach else store.Store()
     if prepare is not None:
         prepare(subject)  # the store is built in here, so a test that needs live state seeds it here
     app = control.make_app(subject, _meta)
@@ -134,7 +142,7 @@ def test_a_call_naming_another_profile_is_refused_and_changes_nothing(profile):
     (profile / "profile.json").write_text('{"hosts": []}', encoding="utf-8")
     (profile / "scenarios" / "other.json").write_text(json.dumps({"overrides": []}), encoding="utf-8")
     config.reload_profile()
-    app = control.make_app(store.Store(), _meta)
+    app = control.make_app(_store_with_device(), _meta)
 
     async def main():
         async with TestClient(TestServer(app)) as client:
@@ -325,7 +333,7 @@ def test_health_names_the_scenario_its_counts_come_from(profile):
     beside counts and sequences that belong to `default`."""
 
     def orphan(subject):
-        subject.active_name = "gone"
+        subject.devices["SIM-1"].active_name = "gone"
 
     _, _, body = call(profile, "GET", "/__mock__/health", prepare=orphan)
 
@@ -413,7 +421,7 @@ def test_health_reads_the_store_after_the_meta_await_and_not_across_it(profile):
     (profile / "scenarios" / "default.json").write_text(json.dumps(SEQ_SCENARIO), encoding="utf-8")
     (profile / "scenarios" / "other.json").write_text(json.dumps(OTHER_SCENARIO), encoding="utf-8")
     config.reload_profile()
-    subject = store.Store()
+    subject = _store_with_device()
 
     async def switch_while_awaited():
         await asyncio.sleep(0)  # the suspension the real provider has
@@ -605,7 +613,7 @@ def test_rules_and_health_report_the_same_runtime_state(profile):
     seed_rules(profile)
     (profile / "profile.json").write_text('{"hosts": []}', encoding="utf-8")
     config.reload_profile()
-    subject = store.Store()
+    subject = _store_with_device()
     store.credit(subject.answer_slot("ovr_orders"))
     app = control.make_app(subject, _meta)
 
@@ -744,7 +752,7 @@ def test_browsing_a_scenario_reports_its_rules_with_no_run(profile):
     seed_browsable(profile)
     (profile / "profile.json").write_text('{"hosts": []}', encoding="utf-8")
     config.reload_profile()
-    subject = store.Store()
+    subject = _store_with_device()
     store.credit(subject.answer_slot("ovr_orders"))  # the *active* rule answered a request
     subject.bump_selected(next(o for o in subject.active_overrides() if o["id"] == "ovr_seq"))
     app = control.make_app(subject, _meta)
@@ -784,7 +792,7 @@ def test_naming_the_active_scenario_returns_the_parameterless_snapshot(profile):
     seed_browsable(profile)
     (profile / "profile.json").write_text('{"hosts": []}', encoding="utf-8")
     config.reload_profile()
-    app = control.make_app(store.Store(), _meta)
+    app = control.make_app(_store_with_device(), _meta)
 
     async def main():
         async with TestClient(TestServer(app)) as client:
@@ -1202,3 +1210,157 @@ def test_health_on_a_port_answers_a_real_control_server(profile, monkeypatch, _n
     payload, refused = asyncio.run(main())
     assert payload is not None and payload["proxyUp"] is True
     assert refused == 421, "the Host header is what the guard judges, so sending the wrong one must fail"
+
+
+# MARK: - Per-device control API
+
+
+def test_devices_attach_list_and_detach_with_callback(profile):
+    (profile / "profile.json").write_text('{"hosts": []}', encoding="utf-8")
+    (profile / "scenarios" / "other.json").write_text(json.dumps({"overrides": []}), encoding="utf-8")
+    config.reload_profile()
+    subject = store.Store()
+    detached_callbacks = []
+    app = control.make_app(subject, _meta, on_detach=detached_callbacks.append)
+    headers = {"Host": config.CONTROL_HOST_HEADER, "Content-Type": "application/json"}
+
+    async def main():
+        async with TestClient(TestServer(app)) as client:
+            r1 = await client.post(
+                "/__mock__/devices",
+                data=json.dumps({"udid": "SIM-A", "name": "iPhone A", "scenario": "other"}),
+                headers=headers,
+            )
+            dup = await client.post(
+                "/__mock__/devices",
+                data=json.dumps({"udid": "SIM-A", "name": "iPhone A"}),
+                headers=headers,
+            )
+            listed = await client.get("/__mock__/devices", headers={"Host": config.CONTROL_HOST_HEADER})
+            removed = await client.delete("/__mock__/devices/SIM-A", headers={"Host": config.CONTROL_HOST_HEADER})
+            missing = await client.delete("/__mock__/devices/SIM-A", headers={"Host": config.CONTROL_HOST_HEADER})
+            return (
+                (r1.status, await r1.json()),
+                (dup.status, await dup.json()),
+                (listed.status, await listed.json()),
+                (removed.status, await removed.json()),
+                (missing.status, await missing.json()),
+            )
+
+    r1, dup, listed, removed, missing = asyncio.run(main())
+    assert r1 == (200, {"udid": "SIM-A", "name": "iPhone A", "activeScenario": "other"})
+    assert dup[0] == 409 and dup[1]["error"] == "device_already_attached"
+    assert listed[0] == 200 and len(listed[1]["devices"]) == 1
+    assert removed == (200, {"detached": "SIM-A", "remaining": []})
+    assert detached_callbacks == ["SIM-A"]
+    assert missing[0] == 404 and missing[1]["error"] == "unknown_device"
+
+
+def test_device_header_isolates_two_simulators_and_unscoped_writes_refuse(profile):
+    (profile / "profile.json").write_text('{"hosts": []}', encoding="utf-8")
+    (profile / "scenarios" / "a.json").write_text(
+        json.dumps({"overrides": [{"id": "ovr_a", "mode": "replace", "status": 200}]}), encoding="utf-8"
+    )
+    (profile / "scenarios" / "b.json").write_text(
+        json.dumps({"overrides": [{"id": "ovr_b", "mode": "replace", "status": 200}]}), encoding="utf-8"
+    )
+    config.reload_profile()
+    subject = store.Store()
+    subject.attach_device("SIM-A", "iPhone A", "a")
+    subject.attach_device("SIM-B", "iPhone B", "b")
+    app = control.make_app(subject, _meta)
+    base_headers = {"Host": config.CONTROL_HOST_HEADER, "Content-Type": "application/json"}
+
+    async def main():
+        async with TestClient(TestServer(app)) as client:
+            unscoped = await client.put(
+                "/__mock__/scenarios/active", data=json.dumps({"name": "default"}), headers=base_headers
+            )
+            empty_hdr = await client.get(
+                "/__mock__/overrides", headers={"Host": config.CONTROL_HOST_HEADER, "X-Lyrebird-Device": "   "}
+            )
+            scoped_switch = await client.put(
+                "/__mock__/scenarios/active",
+                data=json.dumps({"name": "default"}),
+                headers={**base_headers, "X-Lyrebird-Device": "SIM-A"},
+            )
+            scoped_reset = await client.post(
+                "/__mock__/reset",
+                data=json.dumps({"id": "ovr_b"}),
+                headers={**base_headers, "X-Lyrebird-Device": "SIM-B"},
+            )
+            health_unscoped = await client.get("/__mock__/health", headers={"Host": config.CONTROL_HOST_HEADER})
+            health_b = await client.get(
+                "/__mock__/health", headers={"Host": config.CONTROL_HOST_HEADER, "X-Lyrebird-Device": "SIM-B"}
+            )
+            browsed = await client.get("/__mock__/rules?scenario=b", headers={"Host": config.CONTROL_HOST_HEADER})
+            return (
+                (unscoped.status, await unscoped.json()),
+                empty_hdr.status,
+                (scoped_switch.status, await scoped_switch.json()),
+                (scoped_reset.status, await scoped_reset.json()),
+                await health_unscoped.json(),
+                await health_b.json(),
+                (browsed.status, await browsed.json()),
+            )
+
+    unscoped, empty_hdr, scoped_switch, scoped_reset, health_unscoped, health_b, browsed = asyncio.run(main())
+    assert unscoped[0] == 409 and unscoped[1]["error"] == "device_required"
+    assert empty_hdr == 400
+    assert scoped_switch == (200, {"active": "default", "simulator": "SIM-A"})
+    assert scoped_reset[0] == 200 and scoped_reset[1]["simulator"] == "SIM-B"
+    assert health_unscoped["activeScenario"] is None
+    assert set(health_unscoped["devices"]) == {"SIM-A", "SIM-B"}
+    assert health_unscoped["devices"]["SIM-A"]["activeScenario"] == "default"
+    assert health_unscoped["devices"]["SIM-B"]["activeScenario"] == "b"
+    assert health_b["activeScenario"] == "b"
+    assert browsed[0] == 200 and browsed[1]["active"] is False and browsed[1]["scenario"] == "b"
+
+
+def test_post_devices_validates_udid_and_scenario_before_touching_session_journal(profile, monkeypatch, tmp_path):
+    """Invalid UDIDs (`bad/udid`) and unsafe scenario names (`../evil`) must fail with 400
+    BEFORE `_sync_journal_device` can write a phantom device into `session.json`."""
+    import os
+
+    import ownership
+    import session
+
+    (profile / "profile.json").write_text('{"hosts": []}', encoding="utf-8")
+    config.reload_profile()
+    root = tmp_path / "session"
+    monkeypatch.setattr(session, "default_root", lambda: root)
+    sess = session.Session()
+    sess.ensure_root()
+    initial = ownership.SessionRecord(
+        version=ownership.SESSION_VERSION,
+        owner=ownership.Owner(config.CONTROL_PORT, config.PROFILE_FINGERPRINT, str(config.STATE_ROOT)),
+        service=ownership.ServiceRef("Wi-Fi", "en0"),
+        baseline=ownership.Pac("", False),
+        proxy=ownership.Ref(pid=os.getpid(), create_time=100.0),
+        devices=(ownership.Simulator("SIM-A", "iPhone A"),),
+    )
+    sess.write(initial)
+
+    subject = store.Store()
+    subject.attach_device("SIM-A", "iPhone A", "default")
+    app = control.make_app(subject, _meta)
+    headers = {"Host": config.CONTROL_HOST_HEADER, "Content-Type": "application/json"}
+
+    async def main():
+        async with TestClient(TestServer(app)) as client:
+            bad_udid = await client.post(
+                "/__mock__/devices",
+                data=json.dumps({"udid": "bad/udid", "name": "Bad"}),
+                headers=headers,
+            )
+            bad_scenario = await client.post(
+                "/__mock__/devices",
+                data=json.dumps({"udid": "SIM-B", "name": "iPhone B", "scenario": "../evil"}),
+                headers=headers,
+            )
+            return (bad_udid.status, await bad_udid.json()), (bad_scenario.status, await bad_scenario.json())
+
+    bad_udid, bad_scenario = asyncio.run(main())
+    assert bad_udid[0] == 400
+    assert bad_scenario[0] == 400 and bad_scenario[1]["error"] == "invalid_name"
+    assert sess.read() == initial, "invalid POST must never pollute session.json"

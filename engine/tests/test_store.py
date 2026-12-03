@@ -10,10 +10,19 @@ import rules
 import store
 
 
-def make_store(profile):
+def make_store(profile, *, attach=True):
     (profile / "profile.json").write_text('{"hosts": []}')
     config.reload_profile()
-    return store.Store()
+    subject = store.Store()
+    if attach:
+        subject.attach_device("SIM-1", "iPhone 17 Pro")
+    return subject
+
+
+def _attached_store():
+    subject = store.Store()
+    subject.attach_device("SIM-1", "iPhone 17 Pro")
+    return subject
 
 
 # MARK: - Name validation (these names become path components)
@@ -347,7 +356,7 @@ def test_starting_does_not_write_into_the_profile(profile):
     subject = store.Store()
     after = sorted(p.name for p in (profile / "scenarios").iterdir())
     assert before == after, "startup wrote a file into the profile"
-    assert subject.active_name == "default"
+    assert subject.devices == {}, "startup attaches no simulator until `up` registers one"
     assert "default" in subject.scenarios, "default must still exist in memory"
 
 
@@ -379,7 +388,7 @@ def _advanced_once(subject):
 
 def test_a_self_triggered_sequence_advances_when_it_answers(profile):
     _scenario(profile, "default", SEQ)
-    subject = store.Store()
+    subject = _attached_store()
     assert subject.sequence_states()[0]["nextStep"] == 1
     _advanced_once(subject)
     assert subject.sequence_states()[0]["nextStep"] == 2
@@ -391,7 +400,7 @@ def test_runtime_states_gives_a_fresh_sequenced_rule_one_run_id(profile):
     id for one rule. `runtime_states` fixes the order once, and `answer_states` on its own still
     creates nothing."""
     _scenario(profile, "default", SEQ)
-    subject = store.Store()
+    subject = _attached_store()
     assert subject.answer_states()[0]["runId"] is None, "a read on its own mints nothing"
 
     sequences, answers = subject.runtime_states()
@@ -416,7 +425,7 @@ def test_a_shadowed_sequenced_rule_does_not_advance(profile):
         },
         {"id": "specific", "mode": "replace", "status": 404, "match": {"path": "/api/orders/42"}},
     )
-    subject = store.Store()
+    subject = _attached_store()
 
     picked = subject.find_override("GET", "/api/orders/42", {}, "")
     assert picked["id"] == "specific", "the rule with fewer wildcards answers"
@@ -436,7 +445,7 @@ def test_an_advance_on_sequence_ignores_its_own_calls(profile):
         "default",
         {**SEQ, "sequence": {**SEQ["sequence"], "advanceOn": {"method": "DELETE", "path": "/api/items/*"}}},
     )
-    subject = store.Store()
+    subject = _attached_store()
     for _ in range(3):
         _advanced_once(subject)
     assert subject.sequence_states()[0]["nextStep"] == 1
@@ -451,7 +460,7 @@ def test_advance_matching_ignores_a_rule_whose_matcher_does_not_fit(profile):
         "default",
         {**SEQ, "sequence": {**SEQ["sequence"], "advanceOn": {"method": "DELETE", "path": "/api/items/*"}}},
     )
-    subject = store.Store()
+    subject = _attached_store()
     assert subject.advance_matching("DELETE", "/api/other/b", {}, "") == []
 
 
@@ -466,7 +475,7 @@ def test_an_inactive_sequenced_rule_is_never_advanced(profile):
             "sequence": {**SEQ["sequence"], "advanceOn": {"method": "DELETE", "path": "/api/items/*"}},
         },
     )
-    subject = store.Store()
+    subject = _attached_store()
     assert subject.sequenced_overrides() == []
     assert subject.advance_matching("DELETE", "/api/items/b", {}, "") == []
 
@@ -475,7 +484,7 @@ def test_exhausted_and_overrun_are_reported_separately(profile):
     """The clamp at n+1 exists for this: at n, a second and a third advance event land on the same
     value and the two flags collapse into one."""
     _scenario(profile, "default", SEQ)
-    subject = store.Store()
+    subject = _attached_store()
 
     for _ in range(2):
         _advanced_once(subject)
@@ -491,7 +500,7 @@ def test_resolve_override_does_not_move_the_cursor(profile):
     """Selection and advancement are separate so a request is answered from the state it arrived
     in — you never see your own write reflected in its own response."""
     _scenario(profile, "default", SEQ)
-    subject = store.Store()
+    subject = _attached_store()
     override = subject.find_override("GET", "/api/items", {}, "")
     for _ in range(3):
         action, view, progress = subject.resolve_override(override)
@@ -504,7 +513,7 @@ def test_resolve_override_does_not_move_the_cursor(profile):
 def test_switching_scenarios_restarts_the_scenario(profile):
     _scenario(profile, "default", SEQ)
     _scenario(profile, "other")
-    subject = store.Store()
+    subject = _attached_store()
     _advanced_once(subject)
     subject.set_active("other")
     subject.set_active("default")
@@ -516,7 +525,7 @@ def test_switching_scenarios_restarts_the_scenario(profile):
 
 def test_reset_rewinds_and_issues_a_new_run_id(profile):
     _scenario(profile, "default", SEQ)
-    subject = store.Store()
+    subject = _attached_store()
     before = subject.sequence_states()[0]["runId"]
     _advanced_once(subject)
 
@@ -531,7 +540,7 @@ def test_resetting_an_unknown_id_is_distinguishable_from_resetting_nothing(profi
     """None rather than an empty result: a caller that cannot tell them apart believes a typo
     worked."""
     _scenario(profile, "default", SEQ)
-    subject = store.Store()
+    subject = _attached_store()
     assert subject.reset_runtime("nope") is None
     assert subject.reset_runtime()["reset"] != {}
 
@@ -540,13 +549,13 @@ def test_reset_covers_plain_rules_not_just_sequenced_ones(profile):
     """Every rule carries run state now — an answer count — so a reset that skipped plain rules
     would leave the one boundary a test can draw unavailable to exactly the rules that need it."""
     _scenario(profile, "default", {"id": "plain", "mode": "replace", "status": 200})
-    subject = store.Store()
+    subject = _attached_store()
     assert list((subject.reset_runtime() or {})["reset"]) == ["plain"]
 
 
 def test_resetting_a_scenario_with_no_rules_reports_nothing_to_do(profile):
-    subject = store.Store()
-    assert subject.reset_runtime() == {"scenario": "default", "reset": {}}
+    subject = _attached_store()
+    assert subject.reset_runtime() == {"scenario": "default", "simulator": "SIM-1", "reset": {}}
 
 
 def test_a_served_overrun_is_reported_even_when_the_cursor_cannot_move(profile):
@@ -559,7 +568,7 @@ def test_a_served_overrun_is_reported_even_when_the_cursor_cannot_move(profile):
         "default",
         {**SEQ, "sequence": {**SEQ["sequence"], "advanceOn": {"method": "DELETE", "path": "/api/items/*"}}},
     )
-    subject = store.Store()
+    subject = _attached_store()
     for suffix in ("a", "b"):
         subject.advance_matching("DELETE", f"/api/items/{suffix}", {}, "")
     assert subject.sequence_states()[0]["hasOverrun"] is False, "exhausted, but nothing served past it"
@@ -578,7 +587,7 @@ def test_serves_count_each_step_even_when_the_cursor_cannot_move(profile):
         "default",
         {**SEQ, "sequence": {**SEQ["sequence"], "advanceOn": {"method": "DELETE", "path": "/api/items/*"}}},
     )
-    subject = store.Store()
+    subject = _attached_store()
     for _ in range(2):
         subject.resolve_override(subject.find_override("GET", "/api/items", {}, ""))
     state = subject.sequence_states()[0]
@@ -589,7 +598,7 @@ def test_serves_count_each_step_even_when_the_cursor_cannot_move(profile):
 def test_an_overrun_serve_is_not_counted_as_a_step(profile):
     """Past the last step there is no step being served; the overrun has its own flags."""
     _scenario(profile, "default", SEQ)
-    subject = store.Store()
+    subject = _attached_store()
     for _ in range(3):
         _advanced_once(subject)
     assert subject.sequence_states()[0]["serves"] == {"1": 1, "2": 1}
@@ -597,7 +606,7 @@ def test_an_overrun_serve_is_not_counted_as_a_step(profile):
 
 def test_reset_clears_the_serve_counts(profile):
     _scenario(profile, "default", SEQ)
-    subject = store.Store()
+    subject = _attached_store()
     _advanced_once(subject)
     assert subject.sequence_states()[0]["serves"] == {"1": 1}
     subject.reset_runtime()
@@ -606,7 +615,7 @@ def test_reset_clears_the_serve_counts(profile):
 
 def test_reset_clears_a_recorded_overrun(profile):
     _scenario(profile, "default", SEQ)
-    subject = store.Store()
+    subject = _attached_store()
     for _ in range(3):
         _advanced_once(subject)
     assert subject.sequence_states()[0]["hasOverrun"] is True
@@ -618,7 +627,7 @@ def test_reset_always_issues_a_different_run_id(profile, monkeypatch):
     """The token is what stops a retained event from an earlier run satisfying a wait, so a reset
     reissuing the same value has to be impossible rather than merely unlikely."""
     _scenario(profile, "default", SEQ)
-    subject = store.Store()
+    subject = _attached_store()
     seen = {subject.sequence_states()[0]["runId"]}
     for _ in range(20):
         issued = subject.reset_runtime()["reset"]["seq"]
@@ -649,7 +658,7 @@ def test_a_captured_slot_credits_nobody_after_the_scenario_is_switched(profile):
     shared = {"id": "shared", "mode": "patch", "patch": {}}
     _scenario(profile, "default", shared)
     _scenario(profile, "other", shared)
-    subject = store.Store()
+    subject = _attached_store()
     slot = subject.answer_slot("shared")
 
     subject.set_active("other")
@@ -664,7 +673,7 @@ def test_a_captured_slot_credits_nobody_after_a_reset(profile):
     rule a *new* slot — reusing the object and clearing its fields would leave the in-flight answer
     counted into the fresh run the operator just drew a boundary around."""
     _scenario(profile, "default", {"id": "r", "mode": "patch", "patch": {}})
-    subject = store.Store()
+    subject = _attached_store()
     slot = subject.answer_slot("r")
     issued = subject.reset_runtime("r")["reset"]["r"]
 
@@ -676,15 +685,15 @@ def test_reading_answer_states_does_not_mint_run_state(profile):
     """Asking how many answers a rule has must not create the runtime entry that a reset issues a
     run id for — a question is not an event."""
     _scenario(profile, "default", {"id": "untouched", "mode": "replace", "status": 200})
-    subject = store.Store()
+    subject = _attached_store()
     subject.answer_states()
-    assert store._runtime(subject.active_scenario()) == {}
+    assert subject.devices["SIM-1"].runtime == {}
 
 
 def test_switching_scenario_clears_answer_counts(profile):
     _scenario(profile, "default", {"id": "a", "mode": "replace", "status": 200})
     _scenario(profile, "scratch")
-    subject = store.Store()
+    subject = _attached_store()
     store.credit(subject.answer_slot("a"))
     subject.set_active("scratch")
     subject.set_active("default")
@@ -695,7 +704,7 @@ def test_reset_clears_one_rules_answer_count_and_leaves_the_others(profile):
     _scenario(
         profile, "default", {"id": "a", "mode": "replace", "status": 200}, {"id": "b", "mode": "replace", "status": 200}
     )
-    subject = store.Store()
+    subject = _attached_store()
     store.credit(subject.answer_slot("a"))
     store.credit(subject.answer_slot("b"))
     subject.reset_runtime("a")
@@ -706,7 +715,7 @@ def test_answer_states_report_an_inactive_rule_as_inactive(profile):
     """A rule that is switched off can never answer, so a wait on it should fail at once rather
     than burn its timeout."""
     _scenario(profile, "default", {"id": "off", "active": False, "mode": "replace", "status": 200})
-    subject = store.Store()
+    subject = _attached_store()
     assert subject.answer_states() == [{"id": "off", "active": False, "count": 0, "runId": None}]
 
 
@@ -721,7 +730,7 @@ def test_reset_issues_the_run_id_the_following_answers_are_counted_under(profile
     """The whole flow in one place: reset hands back a token, and what the rule answers afterwards
     is reported under exactly that token. Without this, a caller has nothing to compare against."""
     _scenario(profile, "default", {"id": "a", "mode": "replace", "status": 200})
-    subject = store.Store()
+    subject = _attached_store()
     issued = subject.reset_runtime("a")["reset"]["a"]
     store.credit(subject.answer_slot("a"))
     assert subject.answer_states() == [{"id": "a", "active": True, "count": 1, "runId": issued}]
@@ -731,7 +740,7 @@ def test_a_reset_leaves_the_previous_run_id_unclaimable(profile):
     """A count is only ever evidence about the run it was taken in, so the run that produced it has
     to be nameable — and a reset has to make the previous name stop matching."""
     _scenario(profile, "default", {"id": "a", "mode": "replace", "status": 200})
-    subject = store.Store()
+    subject = _attached_store()
     store.credit(subject.answer_slot("a"))
     before = subject.answer_states()[0]["runId"]
     subject.reset_runtime("a")
@@ -747,7 +756,7 @@ def test_a_scenario_switch_answers_in_a_different_run_under_the_same_id(profile)
     shared = {"id": "shared", "mode": "replace", "status": 200}
     _scenario(profile, "default", shared)
     _scenario(profile, "other", shared)
-    subject = store.Store()
+    subject = _attached_store()
     issued = subject.reset_runtime("shared")["reset"]["shared"]
     subject.set_active("other")
     store.credit(subject.answer_slot("shared"))
@@ -759,7 +768,7 @@ def test_a_rule_that_has_no_run_reports_none_rather_than_a_run_with_no_answers(p
     answered". Collapsing the first into the second is how a caller believes a boundary it never
     drew — the reading-does-not-mint rule is what makes the distinction possible."""
     _scenario(profile, "default", {"id": "untouched", "mode": "replace", "status": 200})
-    subject = store.Store()
+    subject = _attached_store()
     assert subject.answer_states() == [{"id": "untouched", "active": True, "count": 0, "runId": None}]
 
 
@@ -767,7 +776,7 @@ def test_answer_and_sequence_states_report_one_run_not_two(profile):
     """One identity per rule, reported by both views. Two tokens for the same boundary would let a
     caller bind a wait and an assertion to different things and never find out."""
     _scenario(profile, "default", SEQ)
-    subject = store.Store()
+    subject = _attached_store()
     subject.reset_runtime("seq")
     answers = {state["id"]: state["runId"] for state in subject.answer_states()}
     assert answers["seq"] == subject.sequence_states()[0]["runId"]
@@ -1090,7 +1099,7 @@ def test_reload_invalidates_prior_run_evidence(profile):
     credits nobody — the same rule `reset_runtime` relies on."""
     _scenario(profile, "default", {"id": "rule", "mode": "replace", "status": 200})
     subject = make_store(profile)
-    slot = store._rule_runtime(subject.active_scenario(), "rule")
+    slot = subject.answer_slot("rule")
     before = slot["runId"]
 
     store.credit(slot)
@@ -1098,7 +1107,7 @@ def test_reload_invalidates_prior_run_evidence(profile):
 
     subject.reload_scenarios()
 
-    after = store._rule_runtime(subject.active_scenario(), "rule")
+    after = subject.answer_slot("rule")
     assert after["runId"] != before, "a fresh scenario carries a fresh run"
     store.credit(slot)
     # `credit` counts into `answers`; asserting on `serves` passed whatever the reload did.
@@ -1184,3 +1193,69 @@ def test_a_dangling_symlink_in_scenarios_is_reported_rather_than_vanishing(profi
     subject = make_store(profile)
 
     assert any("symlink pointing at nothing" in problem for problem in subject.load_problems)
+
+
+# MARK: - Multi-device isolation
+
+
+def test_two_devices_keep_independent_scenarios_cursors_counts_and_run_ids(profile):
+    _scenario(profile, "default", SEQ)
+    _scenario(profile, "other", {"id": "other_rule", "mode": "replace", "status": 503, "match": {"path": "/api/items"}})
+    subject = make_store(profile, attach=False)
+    subject.attach_device("SIM-A", "iPhone A", "default")
+    subject.attach_device("SIM-B", "iPhone B", "default")
+
+    # Both devices run the same scenario, yet advance and credit independently.
+    override_a = subject.find_override("GET", "/api/items", {}, "", device="SIM-A")
+    subject.resolve_override(override_a, device="SIM-A")
+    store.credit(subject.answer_slot("seq", device="SIM-A"))
+    subject.bump_selected(override_a, device="SIM-A")
+
+    assert subject.sequence_states("SIM-A")[0]["nextStep"] == 2
+    assert subject.answer_states("SIM-A")[0]["count"] == 1
+    assert subject.sequence_states("SIM-B")[0]["nextStep"] == 1
+    assert subject.answer_states("SIM-B")[0]["count"] == 0
+
+    # Switching or resetting SIM-A leaves SIM-B's run id, cursor and counts untouched.
+    run_b_before = subject.sequence_states("SIM-B")[0]["runId"]
+    subject.set_active("other", device="SIM-A")
+    assert subject.active_scenario("SIM-A")["name"] == "other"
+    assert subject.active_scenario("SIM-B")["name"] == "default"
+    assert subject.sequence_states("SIM-B")[0]["runId"] == run_b_before
+
+    subject.reset_runtime(device="SIM-A")
+    assert subject.sequence_states("SIM-B")[0]["runId"] == run_b_before
+
+
+def test_unscoped_operations_refuse_when_zero_or_two_devices_are_attached(profile):
+    subject = make_store(profile, attach=False)
+    with pytest.raises(store.DeviceRequired):
+        subject.active_scenario()
+
+    subject.attach_device("SIM-A", "iPhone A")
+    with pytest.raises(store.DeviceAlreadyAttached):
+        subject.attach_device("SIM-A", "iPhone A")
+
+    subject.attach_device("SIM-B", "iPhone B")
+    with pytest.raises(store.DeviceRequired):
+        subject.set_active("default")
+    with pytest.raises(store.UnknownDevice):
+        subject.set_active("default", device="SIM-NOPE")
+
+
+def test_recent_list_and_clear_recent_scope_by_device(profile):
+    subject = make_store(profile, attach=False)
+    subject.attach_device("SIM-A", "iPhone A")
+    subject.attach_device("SIM-B", "iPhone B")
+    subject.record_recent({"method": "GET", "path": "/a", "simulator": "SIM-A"})
+    subject.record_recent({"method": "GET", "path": "/b", "simulator": "SIM-B"})
+    subject.record_recent({"method": "GET", "path": "/host", "simulator": None})
+
+    assert [e["path"] for e in subject.recent_list("SIM-A")] == ["/a"]
+    assert [e["path"] for e in subject.recent_list("SIM-B")] == ["/b"]
+    assert len(subject.recent_list()) == 3
+
+    subject.clear_recent("SIM-A")
+    assert subject.recent_list("SIM-A") == []
+    assert [e["path"] for e in subject.recent_list("SIM-B")] == ["/b"]
+    assert len(subject.recent_list()) == 2

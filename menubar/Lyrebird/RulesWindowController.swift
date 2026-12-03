@@ -9,11 +9,14 @@ final class RulesWindowController: NSWindowController {
     let requests = RequestListController()
     let detail = RuleDetailController()
     private let statusBadge = StatusBadgeView(frame: .zero)
+    private let devicePicker = NSPopUpButton(frame: .zero, pullsDown: false)
     private let interceptionItem = NSToolbarItem(itemIdentifier: .init("interception"))
     private let observation = ModelObservation()
     private var registered = false
     private var pendingDestination: RuleFormatting.Destination?
     private var browsingTask: Task<Void, Never>?
+    private var renderedDeviceUDID: String?
+    private var hasRenderedDeviceState = false
 
     init(model: AppModel, restore: Bool = true) {
         self.model = model
@@ -55,10 +58,16 @@ final class RulesWindowController: NSWindowController {
         window.toolbar = toolbar
         window.toolbarStyle = .unified
         window.titlebarSeparatorStyle = .none
+        devicePicker.controlSize = .small
+        devicePicker.font = NSFont.systemFont(ofSize: 12)
+        devicePicker.target = self
+        devicePicker.action = #selector(selectDeviceFromToolbar(_:))
+        devicePicker.setAccessibilityIdentifier("device-picker")
         sidebar.onSelect = { [weak self] destination in self?.select(destination) }
         sidebar.onActivate = { [weak model] name in Task { await model?.activate(name) } }
         sidebar.canActivate = { [weak model] name in
-            model?.busy == false && model?.scenarios != nil && name != model?.scenarios?.active
+            model?.busy == false && model?.canMutateDeviceState == true && model?.scenarios != nil
+                && name != model?.scenarios?.active
         }
         requests.onActivate = { [weak self] in self?.activateSelectedScenario(nil) }
         requests.onRule = { [weak self] selection in
@@ -75,6 +84,12 @@ final class RulesWindowController: NSWindowController {
                 await self.model.clearRecent()
                 if model.lastError == nil { self.state.recentSelection = nil }
                 self.render()
+            }
+        }
+        requests.onToggleUnattributed = { [weak self] in
+            guard let self else { return }
+            Task {
+                await self.model.setIncludeUnattributedTraffic(!self.model.includeUnattributedTraffic)
             }
         }
         detail.onPickStep = { [weak self] step, rule in
@@ -120,12 +135,30 @@ final class RulesWindowController: NSWindowController {
     func render() {
         // Capture traffic even while showing rules; see trafficUpdatesAfterSwitchingFromRulesWithoutAnotherHealthChange.
         let content = BrowserContent(model: model)
+        // Transient unreadable health reads retain `selectedDeviceUDID` in `AppModel`; ignore them
+        // here so a momentary poll timeout does not clear recent selection or jump scenarios.
+        if case .unreadable = model.healthRead {
+        } else {
+            let currentDevice = model.selectedDevice?.udid
+            if hasRenderedDeviceState, currentDevice != renderedDeviceUDID {
+                state.recentSelection = nil
+                if !state.showsRecent {
+                    if let active = model.activeScenario {
+                        state.select(.scenario(active))
+                    } else if let first = content.scenarios?.scenarios.first?.name {
+                        state.select(.scenario(first))
+                    }
+                }
+            }
+            renderedDeviceUDID = currentDevice
+            hasRenderedDeviceState = true
+        }
         let snapshot: RulesSnapshot?
         if case .ok(let value) = content.rulesRead { snapshot = value } else { snapshot = nil }
         // A cold-opened preview browses its first scenario: there is no active one to start from,
         // and a window that waited for a click showed nothing — see `BrowserControllerTests`.
         state.reconcile(
-            snapshot, initialScenario: model.ownHealth?.activeScenario ?? content.previewList?.scenarios.first?.name)
+            snapshot, initialScenario: model.activeScenario ?? content.previewList?.scenarios.first?.name)
         reconcilePendingDestination(in: snapshot)
         // Browsing an initially active scenario makes subsequent activation changes independent.
         if registered, let scenario = state.scenario, model.browsedScenario != scenario, !state.showsRecent {
@@ -136,9 +169,10 @@ final class RulesWindowController: NSWindowController {
             }
         }
         statusBadge.update(
-            content.status, scenario: model.ownHealth?.activeScenario, help: model.statusLine,
+            content.status, scenario: model.activeScenario, help: model.statusLine,
             previewing: content.previewing)
         updateInterceptionItem()
+        updateDeviceItem()
         updateDismissItem(for: content.lastError)
         window?.toolbar?.validateVisibleItems()
         // While previewing the sidebar draws from the preview alone, nil included: the greyed list a
@@ -187,7 +221,9 @@ final class RulesWindowController: NSWindowController {
     }
 
     var canActivateSelection: Bool {
-        guard !model.busy, let name = state.scenario, !state.showsRecent, let scenarios = model.scenarios else {
+        guard !model.busy, model.canMutateDeviceState, let name = state.scenario, !state.showsRecent,
+            let scenarios = model.scenarios
+        else {
             return false
         }
         return name != scenarios.active && scenarios.scenarios.contains { $0.name == name }
@@ -211,9 +247,47 @@ final class RulesWindowController: NSWindowController {
         Task { await model.toggle() }
     }
 
+    private func updateDeviceItem() {
+        guard let toolbar = window?.toolbar else { return }
+        let devices = model.attachedDevices
+        let existingIndex = toolbar.items.firstIndex { $0.itemIdentifier.rawValue == "device" }
+        if devices.count > 1 {
+            devicePicker.removeAllItems()
+            for device in devices {
+                devicePicker.addItem(withTitle: device.displayLabel(among: devices))
+                if let item = devicePicker.lastItem {
+                    item.representedObject = device.udid
+                    item.toolTip = "\(device.name) (\(device.udid)) · \(device.activeScenario)"
+                }
+            }
+            if let selected = model.selectedDevice?.udid,
+                let index = devices.firstIndex(where: { $0.udid == selected })
+            {
+                devicePicker.selectItem(at: index)
+            }
+            devicePicker.isEnabled = !model.busy
+            devicePicker.sizeToFit()
+            if existingIndex == nil {
+                let statusIndex =
+                    toolbar.items.firstIndex { $0.itemIdentifier.rawValue == "status" } ?? toolbar.items.count
+                toolbar.insertItem(withItemIdentifier: .init("device"), at: statusIndex)
+            }
+        } else if let existingIndex {
+            toolbar.removeItem(at: existingIndex)
+        }
+    }
+
+    @objc private func selectDeviceFromToolbar(_ sender: NSPopUpButton) {
+        guard let udid = sender.selectedItem?.representedObject as? String else { return }
+        Task { await model.selectDevice(udid) }
+    }
+
     private func updateInterceptionItem() {
         let stops = model.stopsRatherThanStarts
-        interceptionItem.label = stops ? "Stop interception" : "Start interception"
+        interceptionItem.label =
+            stops
+            ? (model.healthHasMultipleDevices ? "Stop all interception" : "Stop interception")
+            : "Start interception"
         interceptionItem.image = NSImage(
             systemSymbolName: stops ? "stop.fill" : "play.fill", accessibilityDescription: interceptionItem.label)?
             .withSymbolConfiguration(.init(pointSize: stops ? 12 : 14, weight: .medium))
@@ -244,7 +318,7 @@ extension RulesWindowController: NSWindowDelegate {
 
 extension RulesWindowController: NSToolbarDelegate {
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        toolbarDefaultItemIdentifiers(toolbar) + [.init("dismiss"), .init("refresh")]
+        toolbarDefaultItemIdentifiers(toolbar) + [.init("device"), .init("dismiss"), .init("refresh")]
     }
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
@@ -285,6 +359,10 @@ extension RulesWindowController: NSToolbarDelegate {
         case "status":
             item.label = "Interception status"
             item.view = statusBadge
+        case "device":
+            item.label = "Simulator"
+            item.toolTip = "Choose which attached simulator this window inspects and controls"
+            item.view = devicePicker
         case "refresh":
             item.label = "Refresh"
             item.toolTip = "Refresh status and lists from the running engine"

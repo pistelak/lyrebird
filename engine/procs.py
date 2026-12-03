@@ -22,12 +22,28 @@ inspecting the proxy cannot mistake it for a process that is gone
 
 from __future__ import annotations
 
+import ctypes
 import os
+import sys
 from enum import Enum
 
 import psutil
 
 from ownership import Ref
+
+# Captured at import so `child_pids` only calls macOS libproc when running against the real OS
+# process table; when tests replace `procs.psutil` with `FakePsutil`, child discovery stays inside
+# that double and never queries the host kernel.
+_REAL_PSUTIL = psutil
+
+_LIBPROC: ctypes.CDLL | None = None
+if sys.platform == "darwin":
+    try:
+        _LIBPROC = ctypes.CDLL("/usr/lib/libproc.dylib")
+        _LIBPROC.proc_listchildpids.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+        _LIBPROC.proc_listchildpids.restype = ctypes.c_int
+    except OSError:
+        _LIBPROC = None
 
 
 class ProcessCheckError(RuntimeError):
@@ -179,3 +195,135 @@ def terminate(ref: Ref, port: int, *, term_wait: float = 5.0, kill_wait: float =
         raise ProcessCheckError(f"could not send SIGKILL to pid {ref.pid}: {error}") from None
     settled = _settled(process, ref, port)
     return Termination.STILL_RUNNING if settled is None else settled
+
+
+# MARK: - Simulator process attribution primitives
+
+_DEVICES_SEGMENT = "/CoreSimulator/Devices/"
+_INITIAL_CHILD_SLOTS = 64
+
+EndpointPair = tuple[tuple[str, int], tuple[str, int]]
+
+
+def launchd_sim_udid(cmdline: list[str]) -> str | None:
+    """The simulator UDID a `launchd_sim` argv belongs to, or None if this is not a `launchd_sim`.
+
+    Exact path-segment match on `.../CoreSimulator/Devices/<UDID>/...`, never a loose substring, so
+    an arbitrary command mentioning a UDID cannot masquerade as a simulator's root launcher.
+    """
+    if not cmdline or os.path.basename(cmdline[0]) != "launchd_sim":
+        return None
+    for token in cmdline[1:]:
+        idx = token.find(_DEVICES_SEGMENT)
+        if idx < 0:
+            continue
+        rest = token[idx + len(_DEVICES_SEGMENT) :]
+        udid, sep, _tail = rest.partition("/")
+        if sep and udid:
+            return udid
+    return None
+
+
+def find_launchd_sim_refs() -> dict[str, Ref]:
+    """Map each currently booted simulator UDID to its `launchd_sim` process `Ref`.
+
+    Errors reading any single process or iterating the table are handled fail-safe: a hardened or
+    exiting host process must never abort discovery or let an exception escape attribution.
+    """
+    refs: dict[str, Ref] = {}
+    try:
+        for process in psutil.process_iter(["pid", "name"]):
+            try:
+                name = process.info.get("name")
+                if name != "launchd_sim":
+                    continue
+                if process.status() == psutil.STATUS_ZOMBIE:
+                    continue
+                create_time = process.create_time()
+                udid = launchd_sim_udid(process.cmdline())
+            except (psutil.Error, OSError):
+                continue
+            if udid is not None:
+                refs[udid] = Ref(pid=process.pid, create_time=create_time)
+    except (psutil.Error, OSError):
+        return refs
+    return refs
+
+
+def ref_alive(ref: Ref) -> bool:
+    """True only when `ref.pid` is alive, not a zombie, and still carries `ref.create_time`."""
+    try:
+        process = psutil.Process(ref.pid)
+        if process.status() == psutil.STATUS_ZOMBIE:
+            return False
+        return process.create_time() == ref.create_time
+    except (psutil.Error, OSError):
+        return False
+
+
+def _libproc_child_pids(ppid: int) -> list[int] | None:
+    """Direct child PIDs of `ppid` via Darwin's `libproc.proc_listchildpids`.
+
+    In `<libproc.h>`, `proc_listchildpids` returns the *number of PIDs* (not byte count); dividing
+    by `sizeof(int)` silently drops three quarters of the simulator's processes.
+    """
+    if _LIBPROC is None:
+        return None
+    buf = (ctypes.c_int * _INITIAL_CHILD_SLOTS)()
+    got = _LIBPROC.proc_listchildpids(ppid, buf, ctypes.sizeof(buf))
+    if got <= 0:
+        return []
+    if got < _INITIAL_CHILD_SLOTS:
+        return list(buf[:got])
+    # Saturated the stack-sized buffer: ask for the full count and re-read with headroom.
+    needed = _LIBPROC.proc_listchildpids(ppid, None, 0)
+    if needed <= 0:
+        return list(buf[:got])
+    big = (ctypes.c_int * (needed + 64))()
+    got = _LIBPROC.proc_listchildpids(ppid, big, ctypes.sizeof(big))
+    if got <= 0:
+        return []
+    return list(big[:got])
+
+
+def child_pids(ppid: int) -> list[int]:
+    """Direct child PIDs of `ppid`, using Darwin `libproc` when running against the real OS."""
+    if psutil is _REAL_PSUTIL:
+        found = _libproc_child_pids(ppid)
+        if found is not None:
+            return found
+    children: list[int] = []
+    try:
+        for process in psutil.process_iter(["pid", "ppid"]):
+            try:
+                if process.info.get("ppid") == ppid:
+                    children.append(process.pid)
+            except (psutil.Error, OSError):
+                continue
+    except (psutil.Error, OSError):
+        return children
+    return children
+
+
+def tcp_endpoints(pid: int, *, expected_create_time: float | None = None) -> tuple[float, list[EndpointPair]] | None:
+    """`(create_time, [(laddr, raddr), ...])` for established/connected TCP sockets of `pid`.
+
+    Returns None when the process is gone, is a zombie, fails inspection, or no longer matches
+    `expected_create_time` (guarding cached PIDs against PID reuse). Catches `RuntimeError` too:
+    psutil's macOS `proc_pidinfo(PROC_PIDLISTFDS)` wrapper raises it on certain system processes.
+    """
+    try:
+        process = psutil.Process(pid)
+        if process.status() == psutil.STATUS_ZOMBIE:
+            return None
+        create_time = process.create_time()
+        if expected_create_time is not None and create_time != expected_create_time:
+            return None
+        conns = process.net_connections(kind="tcp")
+    except (psutil.Error, OSError, RuntimeError):
+        return None
+    pairs: list[EndpointPair] = []
+    for conn in conns:
+        if conn.laddr and conn.raddr:
+            pairs.append(((conn.laddr.ip, conn.laddr.port), (conn.raddr.ip, conn.raddr.port)))
+    return create_time, pairs

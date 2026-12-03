@@ -99,9 +99,11 @@ STATE_ROOT: Path
 LOG_ROOT: Path
 LOG_FILE: Path
 PROFILE_FINGERPRINT: str
+SIMULATOR: str | None
+SIMULATOR_FROM_FLAG: bool = False
 
 
-def configure(profile: str | None = None) -> None:
+def configure(profile: str | None = None, simulator: str | None = None) -> None:
     """(Re)resolve every path. Called at import from the environment, and again by the CLI when
     ``--profile`` is given. The CLI exports the resolved path into the mitmdump child's
     environment, so the addon and the supervisor always agree on which profile is live."""
@@ -109,7 +111,7 @@ def configure(profile: str | None = None) -> None:
     # re-resolves them once at startup before anything else imports them. Threading a settings
     # object through the addon, store, control server and CLI would buy nothing here.
     global PROFILE_DIR, PROFILE_FILE, SCENARIOS_DIR
-    global STATE_ROOT, LOG_ROOT, LOG_FILE, PROFILE_FINGERPRINT
+    global STATE_ROOT, LOG_ROOT, LOG_FILE, PROFILE_FINGERPRINT, SIMULATOR, SIMULATOR_FROM_FLAG
 
     raw = profile or os.environ.get("LYREBIRD_PROFILE")
     # Resolved either way. Only the explicit path used to be, so if `~/.config` is a symlink the
@@ -118,6 +120,10 @@ def configure(profile: str | None = None) -> None:
     PROFILE_DIR = (Path(raw).expanduser() if raw else _default_profile()).resolve()
     PROFILE_FILE = PROFILE_DIR / "profile.json"
     SCENARIOS_DIR = PROFILE_DIR / "scenarios"
+
+    raw_sim = simulator if simulator is not None else os.environ.get("LYREBIRD_SIMULATOR")
+    SIMULATOR = raw_sim.strip() if raw_sim and raw_sim.strip() else None
+    SIMULATOR_FROM_FLAG = simulator is not None and SIMULATOR is not None
 
     state_env = os.environ.get("LYREBIRD_STATE_DIR")
     if state_env:
@@ -285,6 +291,12 @@ def reload_profile() -> None:
 def is_intercepted_host(host: str) -> bool:
     """Exact hostname match. Subdomains are not implied — list them explicitly if you need them."""
     return (host or "").lower().split(":")[0] in INTERCEPT_HOSTS
+
+
+def hosts_fingerprint() -> str:
+    """Stable hash of the normalized host routing list, without revealing hostnames."""
+    joined = "\n".join(sorted(set(INTERCEPT_HOSTS)))
+    return hashlib.sha256(joined.encode("utf-8")).hexdigest()[:12]
 
 
 def allow_hosts_regexes() -> list[str]:

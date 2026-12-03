@@ -42,12 +42,26 @@ import supervisor
 
 @click.group()
 @click.option("--profile", type=click.Path(), default=None, help="Profile directory (overrides $LYREBIRD_PROFILE).")
-def cli(profile: str | None) -> None:
+@click.option(
+    "--simulator",
+    default=None,
+    metavar="UDID-OR-NAME",
+    help="Target simulator UDID or name (overrides $LYREBIRD_SIMULATOR).",
+)
+def cli(profile: str | None, simulator: str | None) -> None:
     if profile:
         # Paths only; `_require_profile` reads the contents. Not exported into os.environ: the two
         # child processes get it from `_child_env`, and a process-wide side effect from an
         # argument parser is what made an in-process test leak its profile into the next one.
         config.configure(profile)
+    if simulator is not None:
+        stripped = simulator.strip()
+        if not stripped:
+            raise click.UsageError("--simulator needs a device UDID or name.")
+        config.SIMULATOR = stripped
+        config.SIMULATOR_FROM_FLAG = True
+    else:
+        config.SIMULATOR_FROM_FLAG = False
 
 
 # Every command and group lives in the module named for its concern; this is the only place that

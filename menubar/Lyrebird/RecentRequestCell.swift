@@ -18,14 +18,16 @@ final class RecentRequestCell: NSTableCellView {
         status = BadgeView(RuleFormatting.statusText(entry.status))
         super.init(frame: .zero)
         let outcome =
-            entry.patchSkipped != nil ? "Patch skipped" : entry.matched == nil ? "No override" : "Override answered"
+            entry.isUnattributed
+            ? "Unattributed"
+            : entry.patchSkipped != nil ? "Patch skipped" : entry.matched == nil ? "No override" : "Override answered"
         let caption = NativeStyle.label(outcome, size: 11)
         caption.textColor = .secondaryLabelColor
         let header = NSStackView(views: [method, status, NSView(), caption])
         header.orientation = .horizontal
         header.alignment = .centerY
         header.spacing = 6
-        let path = NSTextField(wrappingLabelWithString: entry.path)
+        let path = NSTextField(wrappingLabelWithString: entry.displayPath)
         path.font = BrowserTypography.code
         path.maximumNumberOfLines = 2
         path.lineBreakMode = .byWordWrapping
@@ -46,9 +48,10 @@ final class RecentRequestCell: NSTableCellView {
                 lessThanOrEqualTo: bottomAnchor, constant: -BrowserMetrics.requestVerticalInset),
         ])
         toolTip =
-            entry.method + " " + RuleFormatting.statusText(entry.status) + " " + entry.path
+            entry.method + " " + RuleFormatting.statusText(entry.status) + " " + entry.displayPath
             + "\n"
-            + (entry.patchSkipped.map { "Patch skipped: " + $0 } ?? entry.matched.map { "Answered by rule: " + $0 }
+            + (entry.unattributed.map { "Unattributed (\($0)): passed through unmodified" }
+                ?? entry.patchSkipped.map { "Patch skipped: " + $0 } ?? entry.matched.map { "Answered by rule: " + $0 }
                 ?? "No override answered")
         setAccessibilityElement(true)
         setAccessibilityLabel(toolTip)
@@ -60,7 +63,7 @@ final class RecentRequestCell: NSTableCellView {
 
     static func height(_ entry: RecentEntry, width: CGFloat) -> CGFloat {
         let font = BrowserTypography.code
-        let pathHeight = (entry.path as NSString).boundingRect(
+        let pathHeight = (entry.displayPath as NSString).boundingRect(
             with: NSSize(
                 width: max(40, width - 2 * BrowserMetrics.requestHorizontalInset), height: .greatestFiniteMagnitude),
             options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: font]

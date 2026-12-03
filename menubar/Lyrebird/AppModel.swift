@@ -63,15 +63,25 @@ final class AppModel {
 
     private struct RememberedScenarios: Equatable {
         var fingerprint: String
+        var device: String?
         var list: ScenarioList
     }
 
-    /// The list to draw a sidebar from when this poll brought none. Nil once the profile has moved
-    /// on, or before the first list ever arrived.
+    /// The list to draw a sidebar from when this poll brought none. Nil once the profile or
+    /// selected simulator has moved on, or before the first list ever arrived.
     var lastScenarios: ScenarioList? {
-        guard let remembered, remembered.fingerprint == expectedFingerprint else { return nil }
+        guard let remembered, remembered.fingerprint == expectedFingerprint,
+            remembered.device == selectedDevice?.udid
+        else { return nil }
         return remembered.list
     }
+
+    /// The attached simulator currently inspected and controlled by the menu and browser window.
+    /// Nil falls back to the first attached device (or unscoped on older engines with no `devices`).
+    private(set) var selectedDeviceUDID: String?
+    /// When true while a simulator is attached, recent traffic fetches unscoped and includes
+    /// unattributed rows alongside the selected simulator's rows. Clear remains device-scoped.
+    private(set) var includeUnattributedTraffic = false
 
     /// Bumped when the window stops wanting the rules it asked for — it closed, or moved to another
     /// scenario — so that a read in flight cannot commit one scenario's rules under another's name.
@@ -95,6 +105,74 @@ final class AppModel {
             return nil
         }
         return health
+    }
+
+    /// How device scoping applies to the current proxy reading.
+    ///
+    /// An older engine omits `devices` entirely (`.legacyUnscoped`), whereas a multi-device engine
+    /// can explicitly report `devices: {}` when no simulator is attached (`.noDevices`). Treating
+    /// `.noDevices` as legacy would leave activation and relaunch enabled against an engine that
+    /// refuses unscoped device mutations.
+    enum DeviceScope: Equatable {
+        case legacyUnscoped
+        case noDevices
+        case selected(DeviceSummary)
+    }
+
+    /// Simulators currently attached to our running proxy, in stable display order.
+    var attachedDevices: [DeviceSummary] {
+        ownHealth?.sortedDevices ?? []
+    }
+
+    /// True when two or more simulators are attached to our running proxy.
+    var hasMultipleDevices: Bool {
+        attachedDevices.count > 1
+    }
+
+    /// True when the answering proxy (even a foreign profile) reports two or more attached simulators.
+    /// Used for whole-session teardown (`down --all`), which must succeed regardless of profile ownership.
+    var healthHasMultipleDevices: Bool {
+        (health?.devices?.count ?? 0) > 1
+    }
+
+    var deviceScope: DeviceScope {
+        guard let devicesMap = ownHealth?.devices else { return .legacyUnscoped }
+        guard !devicesMap.isEmpty, let device = selectedDevice else { return .noDevices }
+        return .selected(device)
+    }
+
+    /// False when a multi-device engine explicitly reports zero attached simulators.
+    var canMutateDeviceState: Bool {
+        deviceScope != .noDevices
+    }
+
+    /// The simulator this UI is currently scoped to, or nil when no devices are reported.
+    var selectedDevice: DeviceSummary? {
+        let devices = attachedDevices
+        guard !devices.isEmpty else { return nil }
+        if let selectedDeviceUDID, let match = devices.first(where: { $0.udid == selectedDeviceUDID }) {
+            return match
+        }
+        return devices.first
+    }
+
+    /// Active scenario for the selected simulator, or the proxy's top-level reading on older engines.
+    var activeScenario: String? {
+        selectedDevice?.activeScenario ?? ownHealth?.activeScenario
+    }
+
+    /// Override count for the selected simulator, or the proxy's top-level reading on older engines.
+    var activeOverrideCount: Int? {
+        selectedDevice?.overrideCount ?? ownHealth?.overrideCount
+    }
+
+    private static func resolveDevice(preferred: String?, in health: Health) -> String? {
+        let devices = health.sortedDevices
+        guard !devices.isEmpty else { return nil }
+        if let preferred, devices.contains(where: { $0.udid == preferred }) {
+            return preferred
+        }
+        return devices.first?.udid
     }
 
     /// A proxy that reports no fingerprint predates the guard, so nothing can vouch for whose it
@@ -157,6 +235,9 @@ final class AppModel {
             let url = try Config.controlURL.get()
             var client = injectedClient ?? MockClient(base: url)
             client.profile = expectedFingerprint
+            // Fall back to the last validated UDID across transient health failures so a racing
+            // Clear cannot turn into an unscoped global clear across every simulator.
+            client.device = selectedDevice?.udid ?? selectedDeviceUDID
             return client
         }
     }
@@ -246,7 +327,7 @@ final class AppModel {
         defer { busy = false }
         let previous = Config.defaults.string(forKey: Config.controlURLKey) ?? Config.defaultControlURL
         if controlURL != previous {
-            if let failure = await Control.down().failure {
+            if let failure = await Control.down(all: healthHasMultipleDevices).failure {
                 return "the session on \(previous) could not be stopped, so the control URL was not changed: \(failure)"
             }
         }
@@ -260,6 +341,7 @@ final class AppModel {
 
     private func clearReadings() {
         healthRead = nil
+        selectedDeviceUDID = nil
         scenariosRead = nil
         recentRead = nil
         rulesRead = nil
@@ -275,6 +357,8 @@ final class AppModel {
         let configuration = configGeneration
         let rulesRun = rulesGeneration
         let browsing = browsedScenario
+        let previousDevice = selectedDeviceUDID
+        let showUnattributed = includeUnattributedTraffic
         let settings = Self.currentSettings
         let client: MockClient
         do {
@@ -294,6 +378,10 @@ final class AppModel {
         guard let expected = expectedFingerprint, fingerprintSettings == settings else { return }
 
         let read = await client.health()
+        var resolvedDevice: String?
+        var shouldUpdateDevice = false
+        var deviceChanged = false
+        var effectiveBrowsing = browsing
         var scenariosRead: MockClient.ScenariosRead?
         var recentRead: MockClient.RecentRead?
         var rulesRead: MockClient.RulesRead?
@@ -302,27 +390,62 @@ final class AppModel {
         // so they are read only when that is ours. Showing another profile's scenarios under this
         // profile's name is the same mistake as showing its health.
         if case .up(let health) = read, Self.isOurs(health, expected: expected) {
-            scenariosRead = await client.scenarios()
-            recentRead = await client.recent()
-            if rulesWindowOpen { rulesRead = await client.rules(scenario: browsing) }
-        } else if Self.isStopped(read), rulesWindowOpen {
-            // Nothing to ask, so the files are read instead — through the CLI, which is the one
-            // reader of scenario files, and only while a window is open to show them. A foreign or
-            // unreadable proxy is not "stopped": those states keep their own placeholders.
-            previewRead = await Self.preview()
+            shouldUpdateDevice = true
+            resolvedDevice = Self.resolveDevice(preferred: previousDevice, in: health)
+            deviceChanged = resolvedDevice != previousDevice
+            if deviceChanged {
+                effectiveBrowsing = resolvedDevice.flatMap { health.devices?[$0]?.activeScenario }
+            }
+            var scoped = client
+            scoped.device = resolvedDevice
+            scenariosRead = await scoped.scenarios()
+            if showUnattributed, let resolvedDevice {
+                var unscoped = client
+                unscoped.device = nil
+                switch await unscoped.recent() {
+                case .ok(let entries):
+                    recentRead = .ok(entries.filter { $0.simulator == resolvedDevice || $0.isUnattributed })
+                case .unavailable(let reason):
+                    recentRead = .unavailable(reason)
+                }
+            } else {
+                recentRead = await scoped.recent()
+            }
+            if rulesWindowOpen { rulesRead = await scoped.rules(scenario: effectiveBrowsing) }
+        } else if Self.isStopped(read) {
+            shouldUpdateDevice = true
+            resolvedDevice = nil
+            if rulesWindowOpen {
+                // Nothing to ask, so the files are read instead — through the CLI, which is the one
+                // reader of scenario files, and only while a window is open to show them. A foreign or
+                // unreadable proxy is not "stopped": those states keep their own placeholders.
+                previewRead = await Self.preview()
+            }
+        } else if case .up = read {
+            // Foreign profile answering on the port: drop any previously selected simulator UDID.
+            shouldUpdateDevice = true
+            resolvedDevice = nil
         }
 
         guard generation == refreshGeneration, configuration == configGeneration,
             settings == Self.currentSettings
         else { return }
         self.healthRead = read
+        if shouldUpdateDevice {
+            self.selectedDeviceUDID = resolvedDevice
+        }
         self.scenariosRead = scenariosRead
         self.recentRead = recentRead
         // Every list that arrives, not only one that renamed the active scenario — see
         // `RulesReadTests`.
-        if case .ok(let list) = scenariosRead { remembered = RememberedScenarios(fingerprint: expected, list: list) }
+        if case .ok(let list) = scenariosRead {
+            remembered = RememberedScenarios(fingerprint: expected, device: resolvedDevice, list: list)
+        }
 
         guard rulesRun == rulesGeneration else { return }  // see `rulesGeneration`
+        if deviceChanged {
+            self.browsedScenario = effectiveBrowsing
+        }
         // Nil, not the previous snapshot: the gate above failing means this proxy is not ours to
         // read, and last poll's rules would then be shown beside a header saying so.
         self.rulesRead = rulesRead
@@ -435,7 +558,14 @@ final class AppModel {
     var statusLine: String {
         switch status {
         case .intercepting:
-            return "Intercepting · \(health?.activeScenario ?? "?") · \(health?.overrideCount ?? 0) override(s)"
+            if deviceScope == .noDevices {
+                return "Intercepting · no simulator attached"
+            }
+            if hasMultipleDevices, let device = selectedDevice {
+                let label = device.displayLabel(among: attachedDevices)
+                return "Intercepting · \(attachedDevices.count) simulators · \(label): \(device.activeScenario)"
+            }
+            return "Intercepting · \(activeScenario ?? "?") · \(activeOverrideCount ?? 0) override(s)"
         case .pacDisabled:
             return "Proxy up, not intercepting — press Start"
         case .pacUnobserved(let reason):
@@ -500,13 +630,43 @@ final class AppModel {
         }
     }
 
+    func setIncludeUnattributedTraffic(_ enabled: Bool) async {
+        guard enabled != includeUnattributedTraffic else { return }
+        includeUnattributedTraffic = enabled
+        await refresh()
+    }
+
+    func selectDevice(_ udid: String) async {
+        guard !busy, udid != selectedDevice?.udid,
+            let target = attachedDevices.first(where: { $0.udid == udid })
+        else { return }
+        selectedDeviceUDID = udid
+        browsedScenario = target.activeScenario
+        rulesGeneration &+= 1
+        scenariosRead = nil
+        recentRead = nil
+        rulesRead = nil
+        await refresh()
+    }
+
     func toggle() async {
         guard !busy else { return }  // Guard here too: a menu action can arrive before its enabled state updates.
         busy = true
         defer { busy = false }
         // `up` is what repairs a disabled PAC, so anything short of intercepting starts — except
         // the states where something else holds the port, which have to be stopped first.
-        let result = stopsRatherThanStarts ? await Control.down() : await Control.up()
+        // With several simulators attached, the Stop action explicitly stops all sessions.
+        let result =
+            stopsRatherThanStarts ? await Control.down(all: healthHasMultipleDevices) : await Control.up()
+        lastError = result.failure
+        await refresh()
+    }
+
+    func detachDevice(_ udid: String) async {
+        guard !busy, !udid.isEmpty else { return }
+        busy = true
+        defer { busy = false }
+        let result = await Control.down(simulator: udid)
         lastError = result.failure
         await refresh()
     }
@@ -552,6 +712,10 @@ final class AppModel {
             lastError = "activate '\(name)': \(refusal)"
             return
         }
+        guard canMutateDeviceState else {
+            lastError = "activate '\(name)': no simulator is attached"
+            return
+        }
         do {
             try await client.activate(name)
             lastError = nil
@@ -595,6 +759,10 @@ final class AppModel {
         guard !busy else { return }
         busy = true
         defer { busy = false }
+        guard canMutateDeviceState else {
+            lastError = "No simulator is attached — attach one with `lyrebird up`."
+            return
+        }
         guard let bundleId = simBundleId, !bundleId.isEmpty else {
             switch status {
             case .intercepting, .pacDisabled, .pacUnobserved, .down:
@@ -604,7 +772,8 @@ final class AppModel {
             }
             return
         }
-        let result = await Control.relaunch(bundleId: bundleId)
+        let result = await Control.relaunch(
+            bundleId: bundleId, simulator: selectedDevice?.udid ?? selectedDeviceUDID)
         lastError = result.failure
     }
 }

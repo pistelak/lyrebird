@@ -279,3 +279,16 @@ def test_relaunch_refuses_over_a_journal_it_cannot_read(profile, runner, monkeyp
     assert result.exit_code == 1
     assert simctl_calls(calls, "launch") == []
     assert "cannot be read" in result.output and "--simulator" in result.output
+
+
+def test_relaunch_refuses_an_unattached_simulator_while_a_session_is_active(profile, runner, monkeypatch):
+    """Launching an unattached simulator while a session runs would put the app in unattributed
+    passthrough instead of meeting any scenario."""
+    _journal_bound_to_the_pad(profile)
+    calls = fake_simctl(monkeypatch, [_PHONE, _PAD])
+
+    result = runner.invoke(cli.cli, ["relaunch", "--simulator", _PHONE["udid"]])
+
+    assert result.exit_code == 1
+    assert "not attached" in result.output
+    assert simctl_calls(calls, "launch") == []

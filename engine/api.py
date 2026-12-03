@@ -15,6 +15,8 @@ import ui
 
 CONTROL = config.CONTROL_ORIGIN
 _PROFILE_HEADER = "X-Lyrebird-Profile"  # says which profile this call means; see `_profile_mismatch`
+_DEVICE_HEADER = "X-Lyrebird-Device"  # says which attached simulator UDID this call means
+_JOURNAL_MANAGED_HEADER = "X-Lyrebird-Journal-Managed"  # set by CLI calls that already hold the session lock
 _HEALTH_PATH = "/__mock__/health"
 
 # The one transport. `ProxyHandler({})` because an `http_proxy` in the environment — or a macOS
@@ -70,10 +72,20 @@ def _refuse_a_foreign_profile(error: urllib.error.HTTPError, body: dict, unprove
         raise SystemExit(unproven_exit)
 
 
-def _request(path: str, *, port: int | None = None, method: str = "GET", payload: Any = None) -> urllib.request.Request:
+def _request(
+    path: str,
+    *,
+    port: int | None = None,
+    method: str = "GET",
+    payload: Any = None,
+    device: str | None = None,
+    profile_fingerprint: str | None = None,
+    journal_managed: bool = False,
+) -> urllib.request.Request:
     """The one place a control request is built: origin and `Host` from `port` (this profile's
     port when None — the guard answers 421 to any other Host), the profile header on every call,
-    and the JSON content type on one that carries a body (415 otherwise).
+    the device header when scoped to a simulator, and the JSON content type on one that carries a
+    body (415 otherwise).
 
     The read and the mutation paths used to build these separately and agree by luck; a change to
     one that missed the other failed as a bare 421 on reads, or as a read answered by a proxy
@@ -82,7 +94,12 @@ def _request(path: str, *, port: int | None = None, method: str = "GET", payload
     """
     origin = CONTROL if port is None else f"http://{config.CONTROL_HOST}:{port}"
     host = config.CONTROL_HOST_HEADER if port is None else f"{config.CONTROL_HOST}:{port}"
-    headers = {"Host": host, _PROFILE_HEADER: config.PROFILE_FINGERPRINT}
+    fingerprint = config.PROFILE_FINGERPRINT if profile_fingerprint is None else profile_fingerprint
+    headers = {"Host": host, _PROFILE_HEADER: fingerprint}
+    if device is not None:
+        headers[_DEVICE_HEADER] = device
+    if journal_managed:
+        headers[_JOURNAL_MANAGED_HEADER] = "1"
     data = None
     if payload is not None:
         data = json.dumps(payload).encode()
@@ -90,7 +107,15 @@ def _request(path: str, *, port: int | None = None, method: str = "GET", payload
     return urllib.request.Request(f"{origin}{path}", data=data, headers=headers, method=method)
 
 
-def _get_json(path: str, timeout: float = 1.5, *, port: int | None = None, unproven_exit: int = 1) -> Any:
+def _get_json(
+    path: str,
+    timeout: float = 1.5,
+    *,
+    port: int | None = None,
+    unproven_exit: int = 1,
+    device: str | None = None,
+    profile_fingerprint: str | None = None,
+) -> Any:
     """The proxy's answer, or None for "nothing usable answered".
 
     Both the URL and the `Host` header follow `port`: the control guard answers 421 to any other
@@ -98,7 +123,9 @@ def _get_json(path: str, timeout: float = 1.5, *, port: int | None = None, unpro
     read as unreachable — see test_health_on_a_port_answers_a_real_control_server.
     """
     try:
-        with _open(_request(path, port=port), timeout) as response:
+        with _open(
+            _request(path, port=port, device=device, profile_fingerprint=profile_fingerprint), timeout
+        ) as response:
             return json.loads(response.read().decode())
     except urllib.error.HTTPError as error:
         # A mismatch is an answer, not an outage: returning None would point at a dead port.
@@ -138,34 +165,138 @@ def _require_same_profile(health: dict, *, unproven_exit: int = 1) -> None:
         raise SystemExit(unproven_exit)
 
 
-def _health(port: int | None = None, *, unproven_exit: int = 1) -> dict | None:
+def _health(
+    port: int | None = None,
+    *,
+    unproven_exit: int = 1,
+    device: str | None = None,
+    profile_fingerprint: str | None = None,
+) -> dict | None:
     """The health payload of the proxy on `port` (this profile's port when None), or None."""
-    payload = _get_json(_HEALTH_PATH, port=port, unproven_exit=unproven_exit)
+    payload = _get_json(
+        _HEALTH_PATH,
+        port=port,
+        unproven_exit=unproven_exit,
+        device=device,
+        profile_fingerprint=profile_fingerprint,
+    )
     return payload if isinstance(payload, dict) else None
 
 
-def _control(path: str, method: str = "GET", payload: Any = None, timeout: float = 3.0) -> Any:
+def _control(
+    path: str,
+    method: str = "GET",
+    payload: Any = None,
+    timeout: float = 3.0,
+    *,
+    device: str | None = None,
+    port: int | None = None,
+    unproven_exit: int = 1,
+    journal_managed: bool = False,
+) -> Any:
     """Call the control API, or exit with its error message.
 
     Exists so nothing outside this function has to remember the loopback Host header, the profile
-    this call means, or the JSON content-type the API requires — the first and last of which
-    otherwise fail as a bare 421 or 415, and the middle of which would act on a stranger's running
-    state.
+    this call means, the simulator device header, or the JSON content-type the API requires — the
+    first and last of which otherwise fail as a bare 421 or 415, and the middle of which would act
+    on a stranger's running state.
     """
     try:
-        with _open(_request(path, method=method, payload=payload), timeout) as response:
+        with _open(
+            _request(
+                path,
+                port=port,
+                method=method,
+                payload=payload,
+                device=device,
+                journal_managed=journal_managed,
+            ),
+            timeout,
+        ) as response:
             return json.loads(response.read().decode())
     except urllib.error.HTTPError as error:
         body = _error_body(error)
         # Before the generic path: a mismatch carries no `detail`, so it would print a bare slug.
-        _refuse_a_foreign_profile(error, body)
+        _refuse_a_foreign_profile(error, body, unproven_exit)
         # `detail` first: the API sends the sentence that names the problem ("match: unknown
         # field 'kind' — a matcher may only carry method, path, query, bodyContains") and
         # `error` only a slug for it. Printing the slug throws away the half that tells you
         # what to do, which is how a supported matcher field ends up looking unsupported.
         detail = body.get("detail") or body.get("error") or error.reason
         click.echo(f"{ui.RED}✗ {detail}{ui.R}")
-        raise SystemExit(1) from None
-    except OSError:
+        raise SystemExit(unproven_exit) from None
+    except (OSError, http.client.HTTPException):
         click.echo(f"{ui.RED}✗ proxy not reachable — is it running? (`lyrebird up`){ui.R}")
-        raise SystemExit(1) from None
+        raise SystemExit(unproven_exit) from None
+    except ValueError:
+        click.echo(f"{ui.RED}✗ control API returned a malformed response{ui.R}")
+        raise SystemExit(unproven_exit) from None
+
+
+def effective_simulator(selector: str | None) -> str | None:
+    """The simulator selector for a command: explicit subcommand option, else top-level/env config.
+
+    An explicit empty or whitespace-only `--simulator` option is refused as a usage error rather
+    than silently falling back to an unscoped command.
+    """
+    if selector is not None:
+        stripped = selector.strip()
+        if not stripped:
+            raise click.UsageError("--simulator needs a device UDID or name.")
+        return stripped
+    return config.SIMULATOR
+
+
+def match_device_udid(selector: str, devices: dict[str, dict]) -> tuple[str | None, str | None]:
+    """Resolve `selector` (exact UDID or unique exact device name) against a proxy `devices` map.
+
+    Returns `(udid, None)` on a unique match, or `(None, reason)` on a miss or ambiguity.
+    """
+    wanted = selector.strip()
+    if not wanted:
+        return None, "--simulator needs a device UDID or name"
+    if wanted in devices:
+        return wanted, None
+    named = [udid for udid, info in devices.items() if isinstance(info, dict) and info.get("name") == wanted]
+    if len(named) == 1:
+        return named[0], None
+    if len(named) > 1:
+        listing = ", ".join(named)
+        return None, f"'{wanted}' names {len(named)} attached simulators ({listing}) — pass the UDID instead"
+    attached = ", ".join(f"{info.get('name', '?')} ({u})" for u, info in devices.items()) or "none"
+    return None, f"simulator '{wanted}' is not attached to this proxy (attached: {attached})"
+
+
+def resolve_device_in_health(health: dict, selector: str | None, *, unproven_exit: int = 1) -> tuple[str | None, dict]:
+    """Return `(udid, view)` where `view` carries `activeScenario`, `sequences` and `answers`.
+
+    Handles both multi-device engines (which report `devices: {udid: {...}}`) and older engines
+    (which omit `devices` and put fields at the top level): when `devices` is present, a named
+    selector must match an attached device and an omitted selector requires a single attached one.
+    """
+    devices = health.get("devices")
+    if not isinstance(devices, dict):
+        if selector is not None:
+            click.echo(
+                f"{ui.RED}✗ this proxy does not support per-simulator state — restart it "
+                f"(`lyrebird down && lyrebird up`) to pick up the current engine.{ui.R}"
+            )
+            raise SystemExit(unproven_exit)
+        return None, health
+
+    if selector is not None:
+        udid, problem = match_device_udid(selector, devices)
+        if problem is not None or udid is None:
+            click.echo(f"{ui.RED}✗ {problem}{ui.R}")
+            raise SystemExit(unproven_exit)
+        return udid, devices[udid]
+
+    if len(devices) == 1:
+        udid = next(iter(devices))
+        return udid, devices[udid]
+    if not devices:
+        click.echo(f"{ui.RED}✗ no simulator is attached to this proxy — run `lyrebird up`{ui.R}")
+        raise SystemExit(unproven_exit)
+    attached = ", ".join(f"{info.get('name', '?')} ({u})" for u, info in devices.items())
+    click.echo(f"{ui.RED}✗ {len(devices)} simulators are attached ({attached}); pass --simulator <udid>{ui.R}")
+    raise SystemExit(unproven_exit)

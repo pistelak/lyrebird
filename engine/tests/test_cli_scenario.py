@@ -17,8 +17,8 @@ def sent(monkeypatch):
     calls = []
     answers = {}
 
-    def control(path, method="GET", payload=None, timeout=3.0):
-        calls.append((path, method, payload))
+    def control(path, method="GET", payload=None, timeout=3.0, *, device=None, port=None, unproven_exit=1):
+        calls.append((path, method, payload, device))
         answer = answers.get((path.split("?")[0], method), {})
         # BaseException, not Exception: `api._control` reports a refusal by raising `SystemExit`,
         # which is not an Exception — a double that tested for one would answer normally and let a
@@ -42,7 +42,7 @@ def test_scenario_reload_without_use_sends_no_selection(sent):
 
     result = _run(scenario.scenario_reload)
 
-    assert sent["calls"][0] == ("/__mock__/scenarios/reload", "POST", {})
+    assert sent["calls"][0] == ("/__mock__/scenarios/reload", "POST", {}, None)
     assert "reloaded 3 scenario(s), active: default" in result.output
     assert "run evidence was reset" in result.output, "counts from before the reload belong to nothing"
 
@@ -65,3 +65,43 @@ def test_a_refused_reload_reports_nothing_reloaded(sent):
 
     assert result.exit_code == 1
     assert "reloaded" not in result.output
+
+
+def test_recent_shows_connect_host_in_human_output_and_preserves_json_fields(sent):
+    """Finding #16: blind-tunnel CONNECT entries have an empty `path` and carry their destination
+    in `host`; human-readable `recent` must show the host while `--json` keeps raw fields."""
+    import json
+
+    entries = [
+        {
+            "id": "1",
+            "method": "CONNECT",
+            "host": "api.example.com",
+            "path": "",
+            "status": 0,
+            "matched": None,
+            "simulator": None,
+            "unattributed": "not_attached_simulator",
+        },
+        {
+            "id": "2",
+            "method": "CONNECT",
+            "host": "shop.example.com",
+            "path": "",
+            "status": 0,
+            "matched": None,
+            "simulator": None,
+            "unattributed": "not_attached_simulator",
+        },
+    ]
+    sent["answers"][("/__mock__/recent", "GET")] = entries
+
+    human = _run(scenario.recent)
+    assert human.exit_code == 0, human.output
+    assert "api.example.com" in human.output
+    assert "shop.example.com" in human.output
+    assert "unattributed: not_attached_simulator" in human.output
+
+    as_json = _run(scenario.recent, "--json")
+    assert as_json.exit_code == 0, as_json.output
+    assert json.loads(as_json.output) == entries

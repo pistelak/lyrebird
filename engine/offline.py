@@ -18,6 +18,7 @@ import api
 import config
 import rules
 import store
+import supervisor
 import ui
 
 # MARK: - Offline inspection
@@ -258,8 +259,22 @@ def validate(name: str | None, as_json: bool) -> None:
     metavar="NAME",
     help="Explain against this saved scenario file instead of the running proxy.",
 )
+@click.option(
+    "--simulator",
+    "simulator_selector",
+    default=None,
+    metavar="UDID-OR-NAME",
+    help="Explain against this attached simulator's active scenario (live mode only).",
+)
 @click.option("--json", "as_json", is_flag=True, help="Machine-readable output.")
-def explain_match(method: str, path: str, body: str, scenario_name: str | None, as_json: bool) -> None:
+def explain_match(
+    method: str,
+    path: str,
+    body: str,
+    scenario_name: str | None,
+    simulator_selector: str | None,
+    as_json: bool,
+) -> None:
     """Which rule a request would select, and why each of the others would not.
 
     Answers at the keyboard what otherwise costs a cold launch and a walk through the app. It also
@@ -287,6 +302,8 @@ def explain_match(method: str, path: str, body: str, scenario_name: str | None, 
 
     problems: list[str] = []
     if scenario_name is not None:
+        if simulator_selector is not None:
+            api.effective_simulator(simulator_selector)
         scenario, problems = _offline_scenario(scenario_name)
         if scenario is None:
             # No ranking to show and no honest way to imply one — every rule in the file is absent,
@@ -300,7 +317,8 @@ def explain_match(method: str, path: str, body: str, scenario_name: str | None, 
             raise SystemExit(1)
         overrides = list(scenario.get("overrides", []))
     else:
-        overrides = api._control("/__mock__/overrides") or []
+        device = supervisor._resolve_device_for_command(simulator_selector)
+        overrides = api._control("/__mock__/overrides", device=device) or []
     selected = rules.find_override(overrides, method, split.path, query, body)
 
     report = []

@@ -446,9 +446,9 @@ def test_up_use_selects_through_the_health_reading_it_decided_on(profile, runner
     monkeypatch.setattr(
         supervisor.api,
         "_control",
-        lambda path, method="GET", payload=None, timeout=3.0: (
-            selected.append(payload["name"]),
-            {"active": payload["name"]},
+        lambda path, method="GET", payload=None, timeout=3.0, **_kw: (
+            selected.append(payload.get("scenario") or payload.get("name")),
+            {"active": payload.get("scenario") or payload.get("name")},
         )[1],
     )
     place.health.payload = {"scenariosNotWhole": {}, "scenarios": ["default", "orders-outage"]}
@@ -480,3 +480,362 @@ def test_up_refuses_contradictory_usage_before_anything_starts(profile, runner, 
 
     assert result.exit_code == 2
     assert place.journal() == Absent() and place.network.calls == []
+
+
+# MARK: - Attaching a second simulator
+
+
+_SIM_A = {"udid": "PHONE-A", "name": "iPhone A", "state": "Booted", "isAvailable": True}
+_SIM_B = {"udid": "PHONE-B", "name": "iPhone B", "state": "Booted", "isAvailable": True}
+
+
+def test_up_attaches_a_second_simulator_to_the_same_profile_without_rewriting_the_pac(profile, runner, monkeypatch):
+    from ownership import Simulator
+
+    table = FakePsutil()
+    proxy = table.spawn_ref(config.CONTROL_PORT, pid=7100)
+    existing = record(proxy, devices=(Simulator("PHONE-A", "iPhone A"),))
+    place = _fresh(
+        monkeypatch,
+        profile,
+        services={"Wi-Fi": ("en0", ours())},
+        journal=existing,
+        table=table,
+        health=FakeHealth(
+            table,
+            payload={
+                "scenarios": ["default", "orders-outage"],
+                "scenariosNotWhole": {},
+                "devices": {
+                    "PHONE-A": {"udid": "PHONE-A", "name": "iPhone A", "activeScenario": "default", "overrideCount": 0}
+                },
+            },
+        ),
+    )
+    sim_calls = fake_simctl(monkeypatch, [_SIM_A, _SIM_B])
+    trusted = []
+    monkeypatch.setattr(sim, "trust_ca_in_sim", lambda s: (trusted.append(s.udid), (True, f"trusted {s}"))[1])
+
+    result = runner.invoke(cli.cli, ["up", "--simulator", "PHONE-B", "--use", "orders-outage"])
+
+    assert result.exit_code == 0, result.output
+    assert place.network.setters() == [], "attaching must not rewrite the installed PAC"
+    assert trusted == ["PHONE-B"]
+    journal = place.journal()
+    assert isinstance(journal, SessionRecord)
+    assert [d.udid for d in journal.devices] == ["PHONE-A", "PHONE-B"]
+    assert any("list" in call for call in sim_calls)
+
+
+def test_up_refuses_to_attach_a_simulator_that_is_already_attached(profile, runner, monkeypatch):
+    from ownership import Simulator
+
+    table = FakePsutil()
+    proxy = table.spawn_ref(config.CONTROL_PORT, pid=7101)
+    existing = record(proxy, devices=(Simulator("PHONE-A", "iPhone A"),))
+    place = _fresh(
+        monkeypatch,
+        profile,
+        services={"Wi-Fi": ("en0", ours())},
+        journal=existing,
+        table=table,
+    )
+    fake_simctl(monkeypatch, [_SIM_A, _SIM_B])
+
+    result = runner.invoke(cli.cli, ["up", "--simulator", "PHONE-A"])
+
+    assert result.exit_code == 1
+    assert "already attached" in result.output
+    assert place.journal() == existing
+    assert place.network.setters() == []
+
+
+def test_failed_attach_unwinds_only_the_new_simulator_and_keeps_the_existing_session(profile, runner, monkeypatch):
+    from ownership import Simulator
+
+    table = FakePsutil()
+    proxy = table.spawn_ref(config.CONTROL_PORT, pid=7102)
+    existing = record(proxy, devices=(Simulator("PHONE-A", "iPhone A"),))
+    place = _fresh(
+        monkeypatch,
+        profile,
+        services={"Wi-Fi": ("en0", ours())},
+        journal=existing,
+        table=table,
+        health=FakeHealth(table, payload={"scenarios": ["default"], "scenariosNotWhole": {}}),
+    )
+    (profile / "profile.json").write_text(
+        '{"hosts": ["api.example.com"], "simBundleId": "com.example.Store"}', encoding="utf-8"
+    )
+    config.reload_profile()
+    fake_simctl(monkeypatch, [_SIM_A, _SIM_B], launch_status=1)
+
+    detached = []
+    monkeypatch.setattr(
+        supervisor,
+        "_detach_on_proxy",
+        lambda udid, port, **_kw: (detached.append((udid, port)) or True, None),
+    )
+
+    result = runner.invoke(cli.cli, ["up", "--simulator", "PHONE-B"])
+
+    assert result.exit_code == 1
+    assert detached == [("PHONE-B", config.CONTROL_PORT)]
+    assert place.journal() == existing, "existing simulator stays recorded"
+    assert place.pac() == ours(), "existing PAC stays installed"
+    assert table.alive(proxy.pid), "existing proxy keeps running"
+
+
+def test_attach_still_detaches_on_unwind_when_post_response_is_lost(profile, runner, monkeypatch):
+    """If POST /devices mutates the proxy and the HTTP response drops before reaching the CLI,
+    unwind must still send DELETE so an unjournalled simulator is not left mocked."""
+    from ownership import Simulator
+
+    table = FakePsutil()
+    proxy = table.spawn_ref(config.CONTROL_PORT, pid=7103)
+    existing = record(proxy, devices=(Simulator("PHONE-A", "iPhone A"),))
+    place = _fresh(
+        monkeypatch,
+        profile,
+        services={"Wi-Fi": ("en0", ours())},
+        journal=existing,
+        table=table,
+        health=FakeHealth(table, payload={"scenarios": ["default"], "scenariosNotWhole": {}}),
+    )
+    fake_simctl(monkeypatch, [_SIM_A, _SIM_B])
+    detached = []
+    monkeypatch.setattr(
+        supervisor,
+        "_detach_on_proxy",
+        lambda udid, port, **_kw: (detached.append((udid, port)) or True, None),
+    )
+    monkeypatch.setattr(supervisor, "_attach_device_on_proxy", lambda *_a, **_kw: "transport lost")
+
+    result = runner.invoke(cli.cli, ["up", "--simulator", "PHONE-B"])
+
+    assert result.exit_code == 1
+    assert detached == [("PHONE-B", config.CONTROL_PORT)]
+    assert place.journal() == existing
+
+
+def test_final_look_fails_and_unwinds_when_attached_device_disappears_from_proxy(profile, runner, monkeypatch):
+    """`_final_look` must verify that the simulator is actually present in `health["devices"]` on
+    the running proxy rather than declaring success over a missing device."""
+    table = FakePsutil()
+    started = table.spawn(config.CONTROL_PORT, pid=7104)
+    # Startup health reports an empty `devices` map; final look ALSO reports empty `devices`
+    # (simulating a concurrent DELETE racing the final check).
+    health = FakeHealth(
+        sequence=[
+            answering(pid=started, scenarios=["default"], scenariosNotWhole={}, devices={}),
+            answering(pid=started, scenarios=["default"], scenariosNotWhole={}, devices={}),
+        ]
+    )
+    place = _fresh(monkeypatch, profile, table=table, health=health)
+    spawning_proxy(monkeypatch, table, pid=started)
+
+    result = runner.invoke(cli.cli, ["up"])
+
+    assert result.exit_code == 1
+    assert "not attached on the running proxy" in result.output
+    assert place.journal() == Absent()
+
+
+def test_failed_attach_with_failed_cleanup_keeps_b_recoverable_for_retry(profile, runner, monkeypatch):
+    """Finding #3 (confirmed POST + failed relaunch + failed DELETE): B stays recorded in the
+    journal and incomplete cleanup is reported so a later `down --simulator B` succeeds while
+    preserving A's PAC and proxy."""
+    from ownership import Simulator
+
+    table = FakePsutil()
+    proxy = table.spawn_ref(config.CONTROL_PORT, pid=7105)
+    sim_a = Simulator("PHONE-A", "iPhone A")
+    sim_b = Simulator("PHONE-B", "iPhone B")
+    existing = record(proxy, devices=(sim_a,))
+    place = _fresh(
+        monkeypatch,
+        profile,
+        services={"Wi-Fi": ("en0", ours())},
+        journal=existing,
+        table=table,
+        health=FakeHealth(table, payload={"scenarios": ["default"], "scenariosNotWhole": {}}),
+    )
+    (profile / "profile.json").write_text(
+        '{"hosts": ["api.example.com"], "simBundleId": "com.example.Store"}', encoding="utf-8"
+    )
+    config.reload_profile()
+    fake_simctl(monkeypatch, [_SIM_A, _SIM_B], launch_status=1)
+
+    detach_attempts = []
+    monkeypatch.setattr(
+        supervisor,
+        "_detach_on_proxy",
+        lambda udid, port, **_kw: (detach_attempts.append(udid) and False, "connection reset"),
+    )
+
+    failed = runner.invoke(cli.cli, ["up", "--simulator", "PHONE-B"])
+    assert failed.exit_code == 1
+    assert "incomplete cleanup" in failed.output
+    assert detach_attempts == ["PHONE-B"]
+    assert place.journal().devices == (sim_a, sim_b), "B stays journalled until DELETE succeeds"
+
+    # Now retry `down --simulator PHONE-B` with DELETE succeeding: A and PAC survive.
+    monkeypatch.setattr(
+        supervisor,
+        "_detach_on_proxy",
+        lambda udid, port, **_kw: (detach_attempts.append(udid) or True, None),
+    )
+    retry = runner.invoke(cli.cli, ["down", "--simulator", "PHONE-B"])
+    assert retry.exit_code == 0, retry.output
+    assert place.journal().devices == (sim_a,)
+    assert place.pac() == ours()
+    assert table.alive(proxy.pid)
+
+
+def test_failed_attach_with_lost_post_response_and_failed_delete_records_b_for_retry(profile, runner, monkeypatch):
+    """Finding #3 (lost POST response + failed DELETE): even when POST failed before updating the
+    journal, a failed rollback DELETE must record B in the journal so `down --simulator B` can clean up."""
+    from ownership import Simulator
+
+    table = FakePsutil()
+    proxy = table.spawn_ref(config.CONTROL_PORT, pid=7106)
+    sim_a = Simulator("PHONE-A", "iPhone A")
+    sim_b = Simulator("PHONE-B", "iPhone B")
+    existing = record(proxy, devices=(sim_a,))
+    place = _fresh(
+        monkeypatch,
+        profile,
+        services={"Wi-Fi": ("en0", ours())},
+        journal=existing,
+        table=table,
+        health=FakeHealth(table, payload={"scenarios": ["default"], "scenariosNotWhole": {}}),
+    )
+    fake_simctl(monkeypatch, [_SIM_A, _SIM_B])
+    monkeypatch.setattr(supervisor, "_attach_device_on_proxy", lambda *_a, **_kw: "transport lost")
+    monkeypatch.setattr(supervisor, "_detach_on_proxy", lambda *_a, **_kw: (False, "connection refused"))
+
+    failed = runner.invoke(cli.cli, ["up", "--simulator", "PHONE-B"])
+    assert failed.exit_code == 1
+    assert "incomplete cleanup" in failed.output
+    assert place.journal().devices == (sim_a, sim_b)
+
+    monkeypatch.setattr(supervisor, "_detach_on_proxy", lambda *_a, **_kw: (True, None))
+    retry = runner.invoke(cli.cli, ["down", "--simulator", "PHONE-B"])
+    assert retry.exit_code == 0, retry.output
+    assert place.journal().devices == (sim_a,)
+    assert place.pac() == ours()
+
+
+def test_attach_refuses_when_profile_hosts_changed_since_proxy_started(profile, runner, monkeypatch):
+    """Finding #10: editing `profile.json` hosts while A runs must stop B from attaching to a
+    stale PAC, without disturbing A or exposing hostnames in `/health`."""
+    from ownership import Simulator
+
+    table = FakePsutil()
+    proxy = table.spawn_ref(config.CONTROL_PORT, pid=7107)
+    existing = record(proxy, devices=(Simulator("PHONE-A", "iPhone A"),))
+    # Startup proxy was configured for api.example.com.
+    (profile / "profile.json").write_text('{"hosts": ["api.example.com"]}', encoding="utf-8")
+    config.reload_profile()
+    startup_hosts_fp = config.hosts_fingerprint()
+
+    place = _fresh(
+        monkeypatch,
+        profile,
+        services={"Wi-Fi": ("en0", ours())},
+        journal=existing,
+        table=table,
+        health=FakeHealth(
+            table,
+            payload={
+                "scenarios": ["default"],
+                "scenariosNotWhole": {},
+                "hostsFingerprint": startup_hosts_fp,
+            },
+        ),
+    )
+    # Now edit the profile on disk to shop.example.com before attaching B.
+    (profile / "profile.json").write_text('{"hosts": ["shop.example.com"]}', encoding="utf-8")
+    ca_calls = []
+    monkeypatch.setattr(sim, "trust_ca_in_sim", lambda s: (ca_calls.append(s) or True, "trusted"))
+    fake_simctl(monkeypatch, [_SIM_A, _SIM_B])
+
+    result = runner.invoke(cli.cli, ["up", "--simulator", "PHONE-B"])
+
+    assert result.exit_code == 1
+    assert "changed since the running proxy started" in result.output
+    assert "shop.example.com" not in result.output and "api.example.com" not in result.output
+    assert ca_calls == [], "must refuse before trusting CA"
+    assert place.journal() == existing
+    assert place.pac() == ours()
+
+
+def test_attach_succeeds_after_network_service_is_renamed_on_same_interface(profile, runner, monkeypatch):
+    """Finding #12: if Wi-Fi (en0) is renamed to Office Wi-Fi while A runs, attaching B resolves
+    the service by its recorded interface during both initial and final checks."""
+    from ownership import ServiceRef, Simulator
+
+    table = FakePsutil()
+    proxy = table.spawn_ref(config.CONTROL_PORT, pid=7108)
+    sim_a = Simulator("PHONE-A", "iPhone A")
+    existing = record(proxy, service=ServiceRef(name="Wi-Fi", device="en0"), devices=(sim_a,))
+    place = _fresh(
+        monkeypatch,
+        profile,
+        services={"Office Wi-Fi": ("en0", ours())},
+        journal=existing,
+        table=table,
+        health=FakeHealth(
+            table,
+            payload={
+                "scenarios": ["default"],
+                "scenariosNotWhole": {},
+                "devices": {
+                    "PHONE-A": {
+                        "udid": "PHONE-A",
+                        "name": "iPhone A",
+                        "activeScenario": "default",
+                        "overrideCount": 0,
+                        "sequences": [],
+                        "answers": [],
+                    }
+                },
+            },
+        ),
+    )
+    fake_simctl(monkeypatch, [_SIM_A, _SIM_B])
+
+    result = runner.invoke(cli.cli, ["up", "--simulator", "PHONE-B", "--no-relaunch"])
+
+    assert result.exit_code == 0, result.output
+    assert [d.udid for d in place.journal().devices] == ["PHONE-A", "PHONE-B"]
+    assert place.pac("Office Wi-Fi") == ours()
+
+
+def test_attach_refuses_unknown_use_scenario_before_trusting_ca(profile, runner, monkeypatch):
+    """Finding #13: `up --simulator B --use typo` against a running session must fail before
+    touching B's keychain, posting to `/__mock__/devices`, or relaunching B."""
+    from ownership import Simulator
+
+    table = FakePsutil()
+    proxy = table.spawn_ref(config.CONTROL_PORT, pid=7109)
+    existing = record(proxy, devices=(Simulator("PHONE-A", "iPhone A"),))
+    place = _fresh(
+        monkeypatch,
+        profile,
+        services={"Wi-Fi": ("en0", ours())},
+        journal=existing,
+        table=table,
+        health=FakeHealth(table, payload={"scenarios": ["default", "checkout"], "scenariosNotWhole": {}}),
+    )
+    calls = fake_simctl(monkeypatch, [_SIM_A, _SIM_B])
+    ca_calls = []
+    monkeypatch.setattr(sim, "trust_ca_in_sim", lambda s: (ca_calls.append(s) or True, "trusted"))
+
+    result = runner.invoke(cli.cli, ["up", "--simulator", "PHONE-B", "--use", "typo"])
+
+    assert result.exit_code == 1
+    assert "no scenario named 'typo'" in result.output
+    assert ca_calls == [], "must not trust CA for a typo scenario"
+    assert not any("launch" in c or "keychain" in c for c in calls)
+    assert place.journal() == existing

@@ -8,6 +8,7 @@ from pathlib import Path
 
 import click
 
+import api
 import config
 import ownership
 import session
@@ -17,8 +18,13 @@ from ownership import Simulator
 # MARK: - Small helpers
 
 
-def _run(args: list[str]) -> subprocess.CompletedProcess:
-    return subprocess.run(args, check=False, capture_output=True, text=True)
+# Bound boot-state queries made under the session lock so a hung CoreSimulator daemon cannot hold
+# recovery (`lyrebird down`) indefinitely.
+_BOOT_QUERY_TIMEOUT = 5.0
+
+
+def _run(args: list[str], *, timeout: float | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(args, check=False, capture_output=True, text=True, timeout=timeout)
 
 
 def _ca_cert() -> Path:
@@ -41,7 +47,7 @@ def _first_line(result: subprocess.CompletedProcess, fallback: str) -> str:
     return text.splitlines()[0] if text else fallback
 
 
-def _simctl_devices() -> list[dict]:
+def _simctl_devices(*, timeout: float | None = None) -> list[dict]:
     """Every device `simctl list devices` reports, flattened across runtimes.
 
     Raises rather than returning `[]` when simctl could not be asked. "There are no simulators"
@@ -54,7 +60,9 @@ def _simctl_devices() -> list[dict]:
     args = ["xcrun", "simctl", "list", "devices", "--json"]
     printable = " ".join(args)
     try:
-        result = _run(args)
+        result = _run(args) if timeout is None else _run(args, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise SimulatorError(f"`{printable}` did not finish within {timeout:g}s") from None
     except OSError as error:
         raise SimulatorError(f"could not run `{printable}`: {error} — is Xcode installed?") from None
     # One refusal for everything short of a readable listing, carrying what the command said on
@@ -96,9 +104,9 @@ def resolve_simulator(selector: str | None) -> Simulator:
     A device that cannot serve — a watch, or one whose runtime is missing — fails at CA trust or at
     the launch, and either unwinds `up`. It is not sorted out here.
 
-    Device selection binds the CA and the relaunch to one simulator. It does *not* isolate that
-    simulator's traffic — the PAC is installed on a network service and scoped by hostname, so
-    every simulator on this Mac, and the Mac itself, follows it for those hosts.
+    Device selection binds the CA, the relaunch, and the proxy's per-simulator scenario and run
+    evidence to that device's UDID. Traffic from unattached simulators and the Mac itself passes
+    through to upstream unmodified.
     """
     devices = _simctl_devices()
     booted = [device for device in devices if device.get("state") == "Booted"]
@@ -174,17 +182,56 @@ def _relaunch(bundle_id: str, simulator: Simulator) -> tuple[bool, str]:
     return False, raw.splitlines()[0]
 
 
+def booted_udids(*, timeout: float | None = None) -> set[str] | None:
+    """The set of currently booted simulator UDIDs, or None when `simctl` could not be read or
+    timed out.
+
+    Returns None rather than `set()` on error or timeout: an unread listing must never look like
+    every simulator was shut down (which would make `down` reap live attachments).
+    """
+    limit = _BOOT_QUERY_TIMEOUT if timeout is None else timeout
+    try:
+        devices = _simctl_devices(timeout=limit)
+    except SimulatorError:
+        return None
+    return {str(d["udid"]) for d in devices if d.get("state") == "Booted" and d.get("udid")}
+
+
+def match_recorded_device(selector: str, devices: tuple[Simulator, ...]) -> Simulator:
+    """Resolve `selector` (exact UDID or unique exact name) against recorded attached devices."""
+    wanted = selector.strip()
+    if not wanted:
+        raise SimulatorError("--simulator needs a device UDID or name")
+    exact_udid = [d for d in devices if d.udid == wanted]
+    if exact_udid:
+        return exact_udid[0]
+    exact_name = [d for d in devices if d.name == wanted]
+    if len(exact_name) == 1:
+        return exact_name[0]
+    if len(exact_name) > 1:
+        listing = "".join(f"\n     · {d.name}  {d.udid}" for d in exact_name)
+        raise SimulatorError(
+            f"'{wanted}' names {len(exact_name)} attached simulators:{listing}\n"
+            f"   name one by UDID with `--simulator <udid>`"
+        )
+    attached = ", ".join(str(d) for d in devices) or "none"
+    raise SimulatorError(f"simulator '{wanted}' is not attached to this session (attached: {attached})")
+
+
 def _bound_simulator(selector: str | None) -> Simulator:
     """The device this session is bound to, or raise saying why there is none.
 
-    `--simulator` wins; otherwise it is the device `up` recorded, because that is the one holding
-    the CA — relaunching the app anywhere else would put it in front of a proxy whose certificate
-    it does not trust. The recorded UDID goes back through `resolve_simulator`, so a device that
-    has been shut down since is reported rather than assumed; with nothing recorded, the same
-    rule as `up`'s applies (the single booted candidate, or a refusal naming them).
+    `--simulator` (or `LYREBIRD_SIMULATOR`) wins; otherwise it is the sole device `up` recorded,
+    because that is the one holding the CA — relaunching the app anywhere else would put it in
+    front of a proxy whose certificate it does not trust. With several devices attached, an
+    unscoped relaunch refuses rather than guessing. The recorded UDID goes back through
+    `resolve_simulator`, so a device that has been shut down since is reported rather than assumed;
+    with nothing recorded, the same rule as `up`'s applies (the single booted candidate, or a
+    refusal naming them).
     """
+    selector = api.effective_simulator(selector)
+    journal = session.Session().read()
     if selector is None:
-        journal = session.Session().read()
         if isinstance(journal, ownership.Unreadable):
             # Not "nothing recorded": that would resolve to whatever is booted, which may not be
             # the device holding the CA. See test_relaunch_refuses_over_a_journal_it_cannot_read.
@@ -192,8 +239,20 @@ def _bound_simulator(selector: str | None) -> Simulator:
                 f"the device this run trusted is recorded in session.json, which cannot be read "
                 f"({journal.reason}) — pass --simulator, or run `lyrebird down`"
             )
-        if isinstance(journal, ownership.SessionRecord) and journal.simulator is not None:
-            selector = journal.simulator.udid
+        if isinstance(journal, ownership.SessionRecord):
+            if len(journal.devices) == 1:
+                selector = journal.devices[0].udid
+            elif len(journal.devices) > 1:
+                listing = "".join(f"\n     · {d.name}  {d.udid}" for d in journal.devices)
+                raise SimulatorError(
+                    f"{len(journal.devices)} simulators are attached to this session:{listing}\n"
+                    f"   name one with `--simulator <udid-or-name>`"
+                )
+    elif isinstance(journal, ownership.SessionRecord) and journal.devices:
+        # While a session is running, relaunching an unattached simulator would launch an app
+        # whose traffic passes through unattributed rather than meeting any scenario.
+        matched = match_recorded_device(selector, journal.devices)
+        selector = matched.udid
     return resolve_simulator(selector)
 
 
@@ -216,6 +275,7 @@ def relaunch_cmd(bundle_id: str | None, simulator_selector: str | None) -> None:
 
     BUNDLEID defaults to `simBundleId` from the profile.
     """
+    selector = api.effective_simulator(simulator_selector)
     if not bundle_id:
         config.reload_profile()
     target = bundle_id or config.PROFILE.sim_bundle_id
@@ -225,7 +285,7 @@ def relaunch_cmd(bundle_id: str | None, simulator_selector: str | None) -> None:
         )
         raise SystemExit(1)
     try:
-        simulator = _bound_simulator(simulator_selector)
+        simulator = _bound_simulator(selector)
     except SimulatorError as error:
         click.echo(f"{ui.RED}✗ {error}{ui.R}")
         raise SystemExit(1) from None

@@ -160,11 +160,14 @@ final class RuleDetailController: NSViewController {
             let entry = content.recent.first(where: { $0.selectionKey == key })
         {
             document.section("Recorded request")
-            document.request(entry.method, entry.path)
+            document.request(entry.method, entry.displayPath)
             if let time = entry.time { document.line("Time: " + time) }
+            if let simulator = entry.simulator { document.line("Simulator: " + simulator, mono: true) }
             document.line("Status: " + RuleFormatting.statusText(entry.status))
             document.section("What happened")
-            document.line(entry.matched.map { "Answered by rule: " + $0 } ?? "No override answered this request.")
+            document.line(
+                entry.unattributed.map { "Unattributed client (\($0)) — passed through unmodified." }
+                    ?? entry.matched.map { "Answered by rule: " + $0 } ?? "No override answered this request.")
             if let reason = entry.patchSkipped { document.line("Patch skipped: " + reason) }
             if let step = entry.selectedStep { document.line("Sequence response: \(step)") }
             if entry.overrun == true { document.line("The sequence was exhausted.") }
