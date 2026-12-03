@@ -7,10 +7,13 @@ files instead, and never changes anything.
 from __future__ import annotations
 
 import json
+import sys
+from pathlib import Path
 
 import click
 
 import api
+import store
 import supervisor
 import ui
 
@@ -72,6 +75,65 @@ def recent(as_json: bool, simulator_selector: str | None) -> None:
         click.echo(f"  {entry['method']:6} {entry['status']}  {target}{mark}{step}{advanced}{skipped}{unattr}{sim_tag}")
 
 
+@click.command()
+@click.argument("source", metavar="FILE_OR_DASH")
+@click.option("--json", "as_json", is_flag=True, help="Machine-readable output.")
+@click.option(
+    "--simulator",
+    "simulator_selector",
+    default=None,
+    metavar="UDID-OR-NAME",
+    help="Apply this ephemeral scenario only on this attached simulator.",
+)
+def apply(source: str, as_json: bool, simulator_selector: str | None) -> None:
+    """Apply an ephemeral scenario from a JSON file (or `-` for stdin) to one simulator.
+
+    Nothing is written into the profile and sibling simulators keep their scenarios, cursors and
+    run evidence untouched. Like `use`, this affects requests that arrive afterwards and relaunches
+    nothing; pass `up --use-file PATH` to apply before launch.
+    """
+    payload = _read_inline_payload(source)
+    device = supervisor._resolve_device_for_command(simulator_selector)
+    result = api._control("/__mock__/scenarios/inline", "PUT", payload, device=device) or {}
+    if as_json:
+        click.echo(json.dumps(result, indent=2))
+        return
+    active = result.get("active", "inline")
+    count = result.get("overrideCount", 0)
+    click.echo(f"active: {active} ({count} override(s))")
+
+
+def _read_inline_payload(source: str) -> dict:
+    """Read and validate an inline scenario JSON payload from a file path or `-` (stdin)."""
+    if source == "-":
+        try:
+            text = sys.stdin.read()
+        except OSError as error:
+            click.echo(f"{ui.RED}✗ could not read scenario from stdin: {error}{ui.R}")
+            raise SystemExit(1) from None
+        label = "stdin"
+    else:
+        path = Path(source).expanduser()
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as error:
+            click.echo(f"{ui.RED}✗ could not read {source}: {error}{ui.R}")
+            raise SystemExit(1) from None
+        label = str(path)
+    try:
+        raw = json.loads(text)
+    except json.JSONDecodeError as error:
+        click.echo(f"{ui.RED}✗ invalid JSON in {label}: {error}{ui.R}")
+        raise SystemExit(1) from None
+    try:
+        store.validate_inline_scenario(raw)
+    except ValueError as error:
+        click.echo(f"{ui.RED}✗ invalid scenario in {label}: {error}{ui.R}")
+        raise SystemExit(1) from None
+    assert isinstance(raw, dict)
+    return raw
+
+
 @click.group(name="scenario")
 def scenario_group() -> None:
     """Work with the scenario files this profile holds."""
@@ -90,10 +152,15 @@ def scenario_reload(use: str | None, simulator_selector: str | None) -> None:
     """Re-read the scenario files, picking up anything added or moved by hand.
 
     All or nothing: if any file cannot be read whole the proxy goes on serving what it already has,
-    and the refusal names the files. Run evidence does not survive a reload — the scenarios are read
-    fresh, so counts and cursors from before it belong to nothing.
+    and the refusal names the files. Run evidence is reset only for simulators whose active
+    scenario changed on disk or was switched via `--use`; unchanged and inline simulators preserve
+    their counts, cursors and run ids.
     """
     device = supervisor._resolve_device_for_command(simulator_selector)
     result = api._control("/__mock__/scenarios/reload", "POST", {"use": use} if use else {}, device=device) or {}
     click.echo(f"✓ reloaded {result.get('reloaded', 0)} scenario(s), active: {result.get('active')}")
-    click.echo(f"{ui.DIM}  run evidence was reset — `lyrebird reset` before asserting{ui.R}")
+    reset_devices = result.get("resetDevices")
+    if reset_devices == []:
+        click.echo(f"{ui.DIM}  no active scenario changed — run evidence preserved{ui.R}")
+    else:
+        click.echo(f"{ui.DIM}  run evidence was reset — `lyrebird reset` before asserting{ui.R}")

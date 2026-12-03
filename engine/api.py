@@ -171,10 +171,12 @@ def _health(
     unproven_exit: int = 1,
     device: str | None = None,
     profile_fingerprint: str | None = None,
+    fresh: bool = False,
 ) -> dict | None:
     """The health payload of the proxy on `port` (this profile's port when None), or None."""
+    path = f"{_HEALTH_PATH}?fresh=1" if fresh else _HEALTH_PATH
     payload = _get_json(
-        _HEALTH_PATH,
+        path,
         port=port,
         unproven_exit=unproven_exit,
         device=device,

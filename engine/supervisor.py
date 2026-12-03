@@ -33,6 +33,7 @@ import ownership
 import procs
 import session
 import simulator as sim
+import store
 import ui
 from ownership import Absent, Configured, Off, Owner, Pac, PacClass, ServiceRef, SessionRecord, Unreadable
 
@@ -214,6 +215,13 @@ def _require_profile() -> None:
     "--use", "use_name", default=None, help="Select this scenario before the app is relaunched, so the launch meets it."
 )
 @click.option(
+    "--use-file",
+    "use_file",
+    type=click.Path(),
+    default=None,
+    help="Apply an ephemeral JSON scenario file to this simulator before relaunching, without touching the profile.",
+)
+@click.option(
     "--simulator",
     "simulator_selector",
     default=None,
@@ -221,14 +229,20 @@ def _require_profile() -> None:
     help="Which simulator to trust the CA in and relaunch on. Defaults to the booted "
     "one; required when more than one is booted.",
 )
-def up(bundle_id: str | None, no_relaunch: bool, use_name: str | None, simulator_selector: str | None) -> None:
+def up(
+    bundle_id: str | None,
+    no_relaunch: bool,
+    use_name: str | None,
+    use_file: str | None,
+    simulator_selector: str | None,
+) -> None:
     """Start the proxy (or attach another simulator to a running session on the same profile), trust
     the CA in the simulator, install the host-scoped PAC, and relaunch the app.
 
-    With `--use NAME` the scenario is selected — and its sequences rewound — before the app is
-    relaunched, so the app's launch requests are answered by that scenario rather than by
-    `default`. That is what a `use` afterwards is too late to fix for an app that caches its launch
-    response.
+    With `--use NAME` (or `--use-file PATH` for an ephemeral per-simulator scenario) the scenario is
+    selected — and its sequences rewound — before the app is relaunched, so the app's launch
+    requests are answered by that scenario rather than by `default`. That is what a `use` afterwards
+    is too late to fix for an app that caches its launch response.
 
     With `--no-relaunch` nothing is launched: pass it when a UI runner owns the app, and start it
     yourself once `up` has exited 0.
@@ -241,8 +255,16 @@ def up(bundle_id: str | None, no_relaunch: bool, use_name: str | None, simulator
     # mean" is not a question to ask after the network has been rewired.
     if no_relaunch and bundle_id:
         raise click.UsageError("--relaunch and --no-relaunch contradict each other: pass one.")
+    if use_name is not None and use_file is not None:
+        raise click.UsageError("--use and --use-file contradict each other: pass one.")
     if use_name is not None and not use_name.strip():
         raise click.UsageError("--use needs a scenario name.")
+    if use_file is not None and not use_file.strip():
+        raise click.UsageError("--use-file needs a scenario file path.")
+    inline_scenario: dict | None = None
+    inline_active_name: str | None = None
+    if use_file is not None:
+        inline_scenario, inline_active_name = _read_use_file(use_file)
     selector = api.effective_simulator(simulator_selector)
 
     _require_profile()
@@ -250,9 +272,32 @@ def up(bundle_id: str | None, no_relaunch: bool, use_name: str | None, simulator
     sess.ensure_root()
     try:
         with sess.locked():
-            _up_locked(sess, bundle_id, no_relaunch, use_name, selector)
+            _up_locked(
+                sess,
+                bundle_id,
+                no_relaunch,
+                use_name,
+                selector,
+                inline_scenario=inline_scenario,
+                inline_active_name=inline_active_name,
+            )
     except session.LockBusy as error:
         raise SystemExit(f"{ui.RED}{error}{ui.R}") from None
+
+
+def _read_use_file(path_str: str) -> tuple[dict, str]:
+    """Read and validate a `--use-file` inline scenario before touching proxy, CA or PAC."""
+    path = Path(path_str).expanduser()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise SystemExit(f"{ui.RED}✗ could not read --use-file {path_str}: {error}{ui.R}") from None
+    try:
+        validated = store.validate_inline_scenario(raw)
+    except ValueError as error:
+        raise SystemExit(f"{ui.RED}✗ invalid --use-file {path_str}: {error}{ui.R}") from None
+    assert isinstance(raw, dict)
+    return raw, validated["name"]
 
 
 def _refuse_foreign_or_unreadable_journal(journal: ownership.Journal, owner: Owner) -> SessionRecord | None:
@@ -319,9 +364,12 @@ def _attach_device_on_proxy(
     use_name: str | None,
     health: dict,
     port: int,
+    *,
+    inline_scenario: dict | None = None,
+    inline_active_name: str | None = None,
 ) -> str | None:
     """Validate `use_name` (when given) and attach `simulator` on the proxy. Returns failure or None."""
-    target = use_name or "default"
+    target = inline_active_name or use_name or "default"
     if use_name is not None:
         problems = _load_problems_for(health, use_name)
         if problems is None:
@@ -341,15 +389,24 @@ def _attach_device_on_proxy(
             )
             return f"scenario '{use_name}' did not load whole: {detail}"
 
+    payload: dict[str, object] = {"udid": simulator.udid, "name": simulator.name}
+    if inline_scenario is not None:
+        payload["inlineScenario"] = inline_scenario
+    else:
+        payload["scenario"] = target
+
     try:
         result = api._control(
             "/__mock__/devices",
             "POST",
-            {"udid": simulator.udid, "name": simulator.name, "scenario": target},
+            payload,
             port=port,
             journal_managed=True,
         )
     except SystemExit:
+        if inline_scenario is not None:
+            click.echo(f"{ui.RED}   could not apply inline scenario '{target}' — the app was NOT relaunched.{ui.R}")
+            return f"could not apply inline scenario '{target}'"
         if use_name is not None:
             known = [str(scenario) for scenario in (health or {}).get("scenarios") or []]
             listing = f"\n   scenarios in this profile: {', '.join(known)}" if known else ""
@@ -357,7 +414,22 @@ def _attach_device_on_proxy(
             return f"could not select scenario '{use_name}'"
         return f"could not attach {simulator} on the running proxy"
 
-    if use_name is not None:
+    if inline_scenario is not None:
+        # Confirm the running proxy actually mounted the inline scenario *before* `_relaunch` runs:
+        # an older proxy ignores unknown keys like `inlineScenario` and attaches to `default`,
+        # which would otherwise launch the app against the wrong scenario before `_final_look` fails.
+        actual = result.get("activeScenario") if isinstance(result, dict) else None
+        is_inline = isinstance(result, dict) and result.get("inline") is True
+        if not is_inline or actual != target:
+            click.echo(
+                f"{ui.RED}✗ the running proxy did not mount inline scenario '{target}' "
+                f"(answered activeScenario={actual!r}, inline={is_inline}) — it may be older than this CLI; "
+                f"the app was NOT relaunched.{ui.R}\n"
+                f"   restart the proxy: `lyrebird down --all && lyrebird up --use-file ...`."
+            )
+            return f"the running proxy does not support inline scenarios (answered {actual!r})"
+        click.echo(f"active: {actual}")
+    elif use_name is not None:
         active = result.get("activeScenario", target) if isinstance(result, dict) else target
         click.echo(f"active: {active}")
     return None
@@ -428,6 +500,9 @@ def _attach_locked(
     no_relaunch: bool,
     use_name: str | None,
     simulator_selector: str | None,
+    *,
+    inline_scenario: dict | None = None,
+    inline_active_name: str | None = None,
 ) -> None:
     """Attach another simulator to an already-running session for this same owner.
 
@@ -540,7 +615,14 @@ def _attach_locked(
     journal_updated = False
     try:
         attach_attempted = True
-        refused = _attach_device_on_proxy(simulator, use_name, health, port)
+        refused = _attach_device_on_proxy(
+            simulator,
+            use_name,
+            health,
+            port,
+            inline_scenario=inline_scenario,
+            inline_active_name=inline_active_name,
+        )
         if refused:
             raise _Unwind(refused)
 
@@ -552,7 +634,13 @@ def _attach_locked(
         journal_updated = True
 
         _relaunch(simulator, bundle_id, no_relaunch, failures)
-        _final_look(updated, health, failures, attached_device=simulator, selected_scenario=use_name or "default")
+        _final_look(
+            updated,
+            health,
+            failures,
+            attached_device=simulator,
+            selected_scenario=inline_active_name or use_name or "default",
+        )
     except _Unwind as unwound:
         _red(unwound.reason)
         _rollback_attach(
@@ -623,6 +711,9 @@ def _up_locked(
     no_relaunch: bool,
     use_name: str | None,
     simulator_selector: str | None,
+    *,
+    inline_scenario: dict | None = None,
+    inline_active_name: str | None = None,
 ) -> None:
     owner = _owner()
     port = owner.control_port
@@ -631,7 +722,16 @@ def _up_locked(
     # test_up_refuses_on_the_journal_without_touching_simctl.
     existing = _refuse_foreign_or_unreadable_journal(sess.read(), owner)
     if existing is not None:
-        _attach_locked(sess, existing, bundle_id, no_relaunch, use_name, simulator_selector)
+        _attach_locked(
+            sess,
+            existing,
+            bundle_id,
+            no_relaunch,
+            use_name,
+            simulator_selector,
+            inline_scenario=inline_scenario,
+            inline_active_name=inline_active_name,
+        )
         return
 
     service, observed, baseline = _acquire_baseline()
@@ -675,7 +775,14 @@ def _up_locked(
         record = _trust_ca(sess, record, simulator, failures)
         attached = False
         if simulator is not None and record.has_device(simulator.udid):
-            refused = _attach_device_on_proxy(simulator, use_name, health, port)
+            refused = _attach_device_on_proxy(
+                simulator,
+                use_name,
+                health,
+                port,
+                inline_scenario=inline_scenario,
+                inline_active_name=inline_active_name,
+            )
             if refused:
                 failures.append(refused)
             else:
@@ -691,7 +798,7 @@ def _up_locked(
             health,
             failures,
             attached_device=simulator if attached else None,
-            selected_scenario=use_name or "default",
+            selected_scenario=inline_active_name or use_name or "default",
         )
     except _Unwind as unwound:
         _red(unwound.reason)
@@ -816,7 +923,9 @@ def _final_look(
     route still carries — observed once, at the end. A step that succeeded a moment ago is no
     defence if the observation says otherwise now."""
     port = record.owner.control_port
-    health = api._health(port, device=attached_device.udid if attached_device else None)
+    # `fresh=True` bypasses the proxy's healthy observation TTL cache so journal corruption, a
+    # disabled PAC or a moved route written during `up` cannot be masked by an earlier poll.
+    health = api._health(port, device=attached_device.udid if attached_device else None, fresh=True)
     if health is None:
         _red(f"the proxy stopped answering on port {port} during startup")
         failures.append("the proxy stopped answering during startup")
@@ -1494,7 +1603,8 @@ def status(as_json: bool, simulator_selector: str | None) -> None:
         if not foreign and (stale := (raw or {}).get("staleScenarioFiles")):
             click.echo(
                 f"  {ui.YELLOW}⚠ changed since the proxy read them: {', '.join(stale)} — "
-                f"run `lyrebird scenario reload` to apply them (a successful reload resets run evidence){ui.R}"
+                f"run `lyrebird scenario reload` to apply them "
+                f"(reloading resets run evidence for changed scenarios){ui.R}"
             )
         for reason in reasons:
             click.echo(f"  {ui.RED}✗ {reason}{ui.R}")

@@ -5,6 +5,7 @@
                                           start proxy, trust CA, install PAC, select, relaunch
     lyrebird down                         stop proxy and restore the previous proxy settings
     lyrebird use <scenario>               switch active scenario
+    lyrebird apply <file-or-dash>         apply an ephemeral scenario to one simulator without touching the profile
     lyrebird recent [--json]              what came through, and which overrides answered
     lyrebird validate [scenario]          check saved scenario files offline; non-zero if any is
                                           not loadable whole
@@ -72,6 +73,7 @@ cli.add_command(supervisor.up)
 cli.add_command(supervisor.down)
 cli.add_command(supervisor.status)
 cli.add_command(scenario.use)
+cli.add_command(scenario.apply)
 cli.add_command(scenario.recent)
 cli.add_command(scenario.scenario_group)
 # Under `scenario` with `reload`, because both are about the files; in `offline` because, unlike

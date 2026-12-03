@@ -18,6 +18,7 @@ running state of profile A, which holds the control port.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import os
 from collections.abc import Awaitable, Callable
@@ -39,6 +40,7 @@ from store import (
     UnknownScenario,
     UnsafeName,
     scenario_parts,
+    validate_inline_scenario,
 )
 
 _BODY_METHODS = ("POST", "PUT", "PATCH", "DELETE")
@@ -174,7 +176,14 @@ async def _safe_json(request: web.Request) -> dict:
     return payload
 
 
-MetaProvider = Callable[[], Awaitable[dict[str, Any]]]
+MetaProvider = Callable[..., Awaitable[dict[str, Any]]]
+
+
+def _accepts_fresh(provider: MetaProvider) -> bool:
+    try:
+        return "fresh" in inspect.signature(provider).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 def make_app(
@@ -185,6 +194,7 @@ def make_app(
 ) -> web.Application:
     app = web.Application(middlewares=[_guard])
     routes = web.RouteTableDef()
+    supports_fresh = _accepts_fresh(meta_provider)
     # Serialise device attach/detach across `await asyncio.to_thread(_sync_journal_device, ...)` so
     # concurrent POST/DELETE /__mock__/devices calls cannot interleave journal writes with store edits.
     device_lock = asyncio.Lock()
@@ -207,21 +217,32 @@ def make_app(
         udid = body.get("udid")
         name = body.get("name")
         scenario = body.get("scenario")
+        inline_scenario = body.get("inlineScenario")
         if not isinstance(udid, str) or not udid.strip():
             return web.json_response({"error": "udid_required", "detail": "simulator udid is required"}, status=400)
         if not isinstance(name, str) or not name.strip():
             return web.json_response({"error": "name_required", "detail": "simulator name is required"}, status=400)
+        if scenario is not None and inline_scenario is not None:
+            return web.json_response(
+                {"error": "invalid_payload", "detail": "pass either 'scenario' or 'inlineScenario', not both"},
+                status=400,
+            )
         if scenario is not None and (not isinstance(scenario, str) or not scenario):
             return web.json_response({"error": "name_required", "detail": "scenario name must be a string"}, status=400)
         clean_udid = Store._validate_udid(udid.strip())
         clean_name = name.strip()
         target_scenario = scenario or "default"
-        scenario_parts(target_scenario)
+        if inline_scenario is not None:
+            # Validate before touching the session journal so an invalid inline payload never
+            # writes a phantom device record into `session.json`.
+            validate_inline_scenario(inline_scenario)
+        else:
+            scenario_parts(target_scenario)
         journal_managed = request.headers.get(_JOURNAL_MANAGED_HEADER) == "1"
         async with device_lock:
             if clean_udid in store.devices:
                 raise DeviceAlreadyAttached(f"simulator '{clean_udid}' is already attached")
-            if target_scenario not in store.scenarios:
+            if inline_scenario is None and target_scenario not in store.scenarios:
                 raise UnknownScenario(f"no scenario named '{target_scenario}' in this profile")
             if not journal_managed:
                 sync_error = await asyncio.to_thread(_sync_journal_device, "attach", clean_udid, clean_name)
@@ -231,12 +252,24 @@ def make_app(
                         status=503,
                     )
             try:
-                state = store.attach_device(clean_udid, clean_name, target_scenario)
+                state = store.attach_device(
+                    clean_udid,
+                    clean_name,
+                    target_scenario,
+                    inline_scenario=inline_scenario,
+                )
             except UnknownScenario:
                 if not journal_managed:
                     await asyncio.to_thread(_sync_journal_device, "detach", clean_udid)
                 raise
-            return web.json_response({"udid": state.udid, "name": state.name, "activeScenario": state.active_name})
+            response_body: dict[str, Any] = {
+                "udid": state.udid,
+                "name": state.name,
+                "activeScenario": state.active_name,
+            }
+            if state.inline_scenario is not None:
+                response_body["inline"] = True
+            return web.json_response(response_body)
 
     @routes.delete("/__mock__/devices/{udid}")
     async def devices_detach(request: web.Request) -> web.StreamResponse:
@@ -265,7 +298,8 @@ def make_app(
         # off this loop, so it suspends — and a scenario switch landing in that gap would pair
         # counters from the scenario before it with meta from after, a snapshot describing no
         # moment that ever existed. Everything after this line is synchronous.
-        meta = await meta_provider()
+        fresh = request.query.get("fresh") == "1"
+        meta = await (meta_provider(fresh=True) if fresh and supports_fresh else meta_provider())
         requested = _requested_device(request)
         devices = store.device_summaries()
         if requested is not None:
@@ -324,12 +358,26 @@ def make_app(
         """
         device = _requested_device(request)
         requested = request.query.get("scenario")
-        if requested is not None:
-            # Checked before the lookup below, which would report an empty name as an unknown
-            # scenario — the wrong problem: `?scenario=` is a client that meant to name one and
+        if requested is not None and not requested:
+            # Checked before any lookup: `?scenario=` is a client that meant to name one and
             # sent nothing, not a client asking after a scenario called "".
-            if not requested:
-                return web.json_response({"error": "name_required"}, status=400)
+            return web.json_response({"error": "name_required"}, status=400)
+
+        # Resolve which device's runtime applies: parameterless always needs one (single-device
+        # default or explicit `X-Lyrebird-Device`); browsing a named scenario only binds to a
+        # device when one was named or when exactly one is attached.
+        target_dev = (
+            store.resolve_device(device)
+            if (requested is None or device is not None or len(store.devices) == 1)
+            else None
+        )
+        matching_inline = (
+            requested is not None
+            and target_dev is not None
+            and target_dev.inline_scenario is not None
+            and requested == target_dev.active_name
+        )
+        if requested is not None and not matching_inline:
             # Validated here rather than left to the membership test: this handler looks the
             # scenario up itself, so without it a name that could never be one — `../x`, three
             # levels deep — reads as a scenario somebody deleted. Every other route validates
@@ -345,15 +393,6 @@ def make_app(
                     },
                     status=404,
                 )
-
-        # Resolve which device's runtime applies: parameterless always needs one (single-device
-        # default or explicit `X-Lyrebird-Device`); browsing a named scenario only binds to a
-        # device when one was named or when exactly one is attached.
-        target_dev = (
-            store.resolve_device(device)
-            if (requested is None or device is not None or len(store.devices) == 1)
-            else None
-        )
 
         # The active read is also the parameterless one, and it is not routed through a membership
         # test: a store whose active scenario has gone heals itself inside `active_overrides`, and a
@@ -474,6 +513,14 @@ def make_app(
             )
         state = store.resolve_device(device)
         return web.json_response({"active": state.active_name, "simulator": state.udid})
+
+    @routes.put("/__mock__/scenarios/inline")
+    async def scenarios_inline(request: web.Request) -> web.StreamResponse:
+        """Mount an ephemeral inline scenario on one attached simulator without writing to disk or
+        affecting sibling simulators."""
+        device = _requested_device(request)
+        body = await _safe_json(request)
+        return web.json_response(store.set_inline_scenario(body, device=device))
 
     @routes.post("/__mock__/scenarios/reload")
     async def scenarios_reload(request: web.Request) -> web.StreamResponse:

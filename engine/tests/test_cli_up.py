@@ -470,7 +470,15 @@ def test_up_use_refuses_to_relaunch_against_a_scenario_that_did_not_load_whole(p
     assert place.journal() == Absent(), "the acquisition unwound"
 
 
-@pytest.mark.parametrize("argv", [["up", "--relaunch", "com.example.Store", "--no-relaunch"], ["up", "--use", "  "]])
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["up", "--relaunch", "com.example.Store", "--no-relaunch"],
+        ["up", "--use", "  "],
+        ["up", "--use-file", "   "],
+        ["up", "--use", "orders-outage", "--use-file", "/tmp/mock.json"],
+    ],
+)
 def test_up_refuses_contradictory_usage_before_anything_starts(profile, runner, monkeypatch, argv):
     """ "Which of these two did you mean" is not a question to ask after the network has been
     rewired."""
@@ -525,6 +533,186 @@ def test_up_attaches_a_second_simulator_to_the_same_profile_without_rewriting_th
     assert isinstance(journal, SessionRecord)
     assert [d.udid for d in journal.devices] == ["PHONE-A", "PHONE-B"]
     assert any("list" in call for call in sim_calls)
+
+
+def test_up_use_file_attaches_inline_scenario_and_rejects_bad_file_before_starting(
+    profile, runner, monkeypatch, tmp_path
+):
+    """`up --use-file PATH` validates upfront before touching the proxy, CA or PAC, and attaches
+    with an inline scenario so launch requests meet it without touching the shared profile."""
+    import json
+
+    from ownership import Simulator
+
+    bad_file = tmp_path / "bad.json"
+    bad_file.write_text(json.dumps({"overrides": [{"mode": "replace", "statsu": 503}]}), encoding="utf-8")
+    place = _fresh(monkeypatch, profile)
+    bad = runner.invoke(cli.cli, ["up", "--use-file", str(bad_file)])
+    assert bad.exit_code == 1
+    assert place.journal() == Absent() and place.network.calls == []
+
+    good_file = tmp_path / "inline-orders.json"
+    good_file.write_text(
+        json.dumps(
+            {
+                "name": "slot-b-mock",
+                "overrides": [{"id": "ovr_b", "mode": "replace", "status": 503, "match": {"path": "/api/v1/orders"}}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    table = FakePsutil()
+    proxy = table.spawn_ref(config.CONTROL_PORT, pid=7100)
+    existing = record(proxy, devices=(Simulator("PHONE-A", "iPhone A"),))
+    place = _fresh(
+        monkeypatch,
+        profile,
+        services={"Wi-Fi": ("en0", ours())},
+        journal=existing,
+        table=table,
+        health=FakeHealth(
+            table,
+            payload={
+                "scenarios": ["default"],
+                "scenariosNotWhole": {},
+                "devices": {
+                    "PHONE-A": {"udid": "PHONE-A", "name": "iPhone A", "activeScenario": "default", "overrideCount": 0}
+                },
+            },
+        ),
+    )
+    fake_simctl(monkeypatch, [_SIM_A, _SIM_B])
+    monkeypatch.setattr(sim, "trust_ca_in_sim", lambda s: (True, f"trusted {s}"))
+
+    result = runner.invoke(cli.cli, ["up", "--simulator", "PHONE-B", "--use-file", str(good_file)])
+    assert result.exit_code == 0, result.output
+    assert "active: inline:slot-b-mock" in result.output
+    assert place.network.setters() == []
+
+
+def test_up_use_file_refuses_older_proxy_without_relaunching_the_app(profile, runner, monkeypatch, tmp_path):
+    """An older proxy accepts `POST /__mock__/devices` while ignoring unknown `inlineScenario` and
+    attaching `default`. `up --use-file` must refuse immediately before `_relaunch` runs, and roll
+    back only the new device without disturbing siblings."""
+    import json
+    import urllib.parse
+
+    from cli_doubles import _Response
+    from ownership import Simulator
+
+    mock_file = tmp_path / "inline-orders.json"
+    mock_file.write_text(
+        json.dumps({"name": "slot-b-mock", "overrides": [{"id": "ovr_b", "mode": "replace", "status": 503}]}),
+        encoding="utf-8",
+    )
+    table = FakePsutil()
+    proxy = table.spawn_ref(config.CONTROL_PORT, pid=7100)
+    existing = record(proxy, devices=(Simulator("PHONE-A", "iPhone A"),))
+
+    class LegacyAttachHealth(FakeHealth):
+        def _open(self, request, timeout=1.5):
+            parsed = urllib.parse.urlsplit(request.full_url)
+            if parsed.path == "/__mock__/devices" and request.get_method() == "POST":
+                body = json.loads((request.data or b"{}").decode())
+                udid, name = body["udid"], body["name"]
+                # Simulates an older proxy ignoring `inlineScenario` and attaching `default`.
+                self.attached[udid] = {
+                    "udid": udid,
+                    "name": name,
+                    "activeScenario": "default",
+                    "overrideCount": 0,
+                    "sequences": [],
+                    "answers": [],
+                }
+                return _Response({"udid": udid, "name": name, "activeScenario": "default"})
+            return super()._open(request, timeout)
+
+    health = LegacyAttachHealth(
+        table,
+        payload={
+            "scenarios": ["default"],
+            "scenariosNotWhole": {},
+            "devices": {
+                "PHONE-A": {"udid": "PHONE-A", "name": "iPhone A", "activeScenario": "default", "overrideCount": 0}
+            },
+        },
+    )
+    place = _fresh(
+        monkeypatch,
+        profile,
+        services={"Wi-Fi": ("en0", ours())},
+        journal=existing,
+        table=table,
+        health=health,
+    )
+    fake_simctl(monkeypatch, [_SIM_A, _SIM_B])
+    monkeypatch.setattr(sim, "trust_ca_in_sim", lambda s: (True, f"trusted {s}"))
+    relaunched = []
+    monkeypatch.setattr(
+        sim, "_relaunch", lambda bundle, device: (relaunched.append((bundle, device.udid)), (True, ""))[1]
+    )
+
+    result = runner.invoke(
+        cli.cli,
+        ["up", "--simulator", "PHONE-B", "--relaunch", "com.example.Store", "--use-file", str(mock_file)],
+    )
+
+    assert result.exit_code == 1
+    assert relaunched == [], "must never relaunch the app against `default` when inline mount was ignored"
+    assert "PHONE-B" not in health.attached, "failed attach rolled back on the proxy"
+    journal = place.journal()
+    assert isinstance(journal, SessionRecord) and [d.udid for d in journal.devices] == ["PHONE-A"]
+
+
+def test_up_use_file_fresh_start_succeeds_and_requests_fresh_final_health(profile, runner, monkeypatch, tmp_path):
+    """Fresh `up --use-file` mounts inline on startup and queries `?fresh=1` for its final
+    postcondition check."""
+    import json
+    import urllib.parse
+
+    mock_file = tmp_path / "fresh.json"
+    mock_file.write_text(
+        json.dumps({"name": "fresh-mock", "overrides": [{"id": "ovr_1", "mode": "replace", "status": 503}]}),
+        encoding="utf-8",
+    )
+
+    seen_queries: list[str] = []
+
+    class RecordingHealth(FakeHealth):
+        def _open(self, request, timeout=1.5):
+            parsed = urllib.parse.urlsplit(request.full_url)
+            if parsed.path == "/__mock__/health":
+                seen_queries.append(parsed.query)
+            return super()._open(request, timeout)
+
+    table = FakePsutil()
+    health = RecordingHealth(table, payload={"scenarios": ["default"], "scenariosNotWhole": {}, "devices": {}})
+    place = _fresh(monkeypatch, profile, table=table, health=health)
+    fake_simctl(monkeypatch, [_SIM_A])
+    monkeypatch.setattr(sim, "trust_ca_in_sim", lambda s: (True, f"trusted {s}"))
+
+    ok = runner.invoke(cli.cli, ["up", "--simulator", "PHONE-A", "--use-file", str(mock_file)])
+    assert ok.exit_code == 0, ok.output
+    assert "active: inline:fresh-mock" in ok.output
+    assert "fresh=1" in seen_queries, "`_final_look` must bypass the healthy observation TTL cache"
+    assert isinstance(place.journal(), SessionRecord)
+
+
+def test_up_use_file_unwinds_cleanly_when_no_simulator_is_booted(profile, runner, monkeypatch, tmp_path):
+    """When no simulator is booted on a fresh start, `up --use-file` unwinds cleanly."""
+    import json
+
+    mock_file = tmp_path / "fresh.json"
+    mock_file.write_text(
+        json.dumps({"name": "fresh-mock", "overrides": [{"id": "ovr_1", "mode": "replace", "status": 503}]}),
+        encoding="utf-8",
+    )
+    place = _fresh(monkeypatch, profile)
+    fake_simctl(monkeypatch, [])
+
+    no_sim = runner.invoke(cli.cli, ["up", "--use-file", str(mock_file)])
+    assert no_sim.exit_code == 1
+    assert place.journal() == Absent()
 
 
 def test_up_refuses_to_attach_a_simulator_that_is_already_attached(profile, runner, monkeypatch):

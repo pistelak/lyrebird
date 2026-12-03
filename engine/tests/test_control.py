@@ -1256,6 +1256,188 @@ def test_devices_attach_list_and_detach_with_callback(profile):
     assert missing[0] == 404 and missing[1]["error"] == "unknown_device"
 
 
+def test_delete_recent_refuses_unscoped_with_multiple_devices_and_scopes_cleanly(profile):
+    """Unscoped `DELETE /__mock__/recent` must return 409 `device_required` when 2+ simulators are
+    attached instead of wiping sibling simulators' traffic."""
+    (profile / "profile.json").write_text('{"hosts": []}', encoding="utf-8")
+    config.reload_profile()
+    subject = store.Store()
+    subject.attach_device("SIM-A", "iPhone A")
+    subject.attach_device("SIM-B", "iPhone B")
+    subject.record_recent({"method": "GET", "path": "/a", "simulator": "SIM-A"})
+    subject.record_recent({"method": "GET", "path": "/b", "simulator": "SIM-B"})
+    app = control.make_app(subject, _meta)
+
+    async def main():
+        async with TestClient(TestServer(app)) as client:
+            unscoped = await client.delete("/__mock__/recent", headers={"Host": config.CONTROL_HOST_HEADER})
+            scoped = await client.delete(
+                "/__mock__/recent", headers={"Host": config.CONTROL_HOST_HEADER, "X-Lyrebird-Device": "SIM-A"}
+            )
+            return (unscoped.status, await unscoped.json()), scoped.status
+
+    unscoped, scoped_status = asyncio.run(main())
+    assert unscoped[0] == 409 and unscoped[1]["error"] == "device_required"
+    assert scoped_status == 200
+    assert subject.recent_list("SIM-A") == []
+    assert [e["path"] for e in subject.recent_list("SIM-B")] == ["/b"]
+
+
+def test_put_scenarios_inline_and_post_devices_inline_scenario(profile):
+    """`PUT /__mock__/scenarios/inline` and `POST /__mock__/devices` with `inlineScenario` isolate
+    per device, reject bad payloads/bodyFile without mutating state, and work with `/__mock__/rules`."""
+    (profile / "profile.json").write_text('{"hosts": []}', encoding="utf-8")
+    (profile / "scenarios" / "a.json").write_text(
+        json.dumps({"overrides": [{"id": "ovr_a", "mode": "replace", "status": 200}]}), encoding="utf-8"
+    )
+    config.reload_profile()
+    subject = store.Store()
+    subject.attach_device("SIM-A", "iPhone A", "a")
+    app = control.make_app(subject, _meta)
+    base_headers = {"Host": config.CONTROL_HOST_HEADER, "Content-Type": "application/json"}
+
+    async def main():
+        async with TestClient(TestServer(app)) as client:
+            # Attach SIM-B directly with an inlineScenario.
+            conflict = await client.post(
+                "/__mock__/devices",
+                data=json.dumps({"udid": "SIM-B", "name": "iPhone B", "scenario": "a", "inlineScenario": {}}),
+                headers=base_headers,
+            )
+            bad_attach = await client.post(
+                "/__mock__/devices",
+                data=json.dumps(
+                    {
+                        "udid": "SIM-B",
+                        "name": "iPhone B",
+                        "inlineScenario": {
+                            "overrides": [
+                                {"mode": "replace", "bodyFile": "x.png", "headers": {"Content-Type": "image/png"}}
+                            ]
+                        },
+                    }
+                ),
+                headers=base_headers,
+            )
+            attached_inline = await client.post(
+                "/__mock__/devices",
+                data=json.dumps(
+                    {
+                        "udid": "SIM-B",
+                        "name": "iPhone B",
+                        "inlineScenario": {
+                            "name": "sim-b-mock",
+                            "overrides": [
+                                {"id": "ovr_b", "mode": "replace", "status": 503, "match": {"path": "/api/b"}}
+                            ],
+                        },
+                    }
+                ),
+                headers=base_headers,
+            )
+            # With 2 attached, unscoped inline PUT refuses 409.
+            unscoped_inline = await client.put(
+                "/__mock__/scenarios/inline",
+                data=json.dumps({"overrides": []}),
+                headers=base_headers,
+            )
+            # Scoped inline PUT on SIM-A applies cleanly; SIM-B stays untouched.
+            scoped_inline = await client.put(
+                "/__mock__/scenarios/inline",
+                data=json.dumps(
+                    {"name": "sim-a-mock", "overrides": [{"id": "ovr_inline_a", "mode": "replace", "status": 418}]}
+                ),
+                headers={**base_headers, "X-Lyrebird-Device": "SIM-A"},
+            )
+            # Both parameterless and `?scenario=inline:...` `/__mock__/rules` work for that device.
+            rules_paramless = await client.get(
+                "/__mock__/rules", headers={"Host": config.CONTROL_HOST_HEADER, "X-Lyrebird-Device": "SIM-A"}
+            )
+            rules_named = await client.get(
+                "/__mock__/rules?scenario=inline:sim-a-mock",
+                headers={"Host": config.CONTROL_HOST_HEADER, "X-Lyrebird-Device": "SIM-A"},
+            )
+            # Asking another device for SIM-A's inline name is refused (not leaked across devices).
+            rules_other = await client.get(
+                "/__mock__/rules?scenario=inline:sim-a-mock",
+                headers={"Host": config.CONTROL_HOST_HEADER, "X-Lyrebird-Device": "SIM-B"},
+            )
+            health_a = await client.get(
+                "/__mock__/health", headers={"Host": config.CONTROL_HOST_HEADER, "X-Lyrebird-Device": "SIM-A"}
+            )
+            scenarios_a = await client.get(
+                "/__mock__/scenarios", headers={"Host": config.CONTROL_HOST_HEADER, "X-Lyrebird-Device": "SIM-A"}
+            )
+            return (
+                (conflict.status, await conflict.json()),
+                (bad_attach.status, await bad_attach.json()),
+                (attached_inline.status, await attached_inline.json()),
+                (unscoped_inline.status, await unscoped_inline.json()),
+                (scoped_inline.status, await scoped_inline.json()),
+                (rules_paramless.status, await rules_paramless.json()),
+                (rules_named.status, await rules_named.json()),
+                rules_other.status,
+                (health_a.status, await health_a.json()),
+                (scenarios_a.status, await scenarios_a.json()),
+            )
+
+    (
+        conflict,
+        bad_attach,
+        attached_inline,
+        unscoped_inline,
+        scoped_inline,
+        rules_paramless,
+        rules_named,
+        rules_other,
+        health_a,
+        scenarios_a,
+    ) = asyncio.run(main())
+    assert conflict[0] == 400
+    assert bad_attach[0] == 400 and "bodyFile" in bad_attach[1]["detail"]
+    assert attached_inline == (
+        200,
+        {"udid": "SIM-B", "name": "iPhone B", "activeScenario": "inline:sim-b-mock", "inline": True},
+    )
+    assert unscoped_inline[0] == 409 and unscoped_inline[1]["error"] == "device_required"
+    assert scoped_inline[0] == 200
+    assert scoped_inline[1]["active"] == "inline:sim-a-mock"
+    assert scoped_inline[1]["ruleIds"] == ["ovr_inline_a"]
+    assert rules_paramless[0] == 200 and rules_paramless[1]["active"] is True
+    assert [r["id"] for r in rules_paramless[1]["rules"]] == ["ovr_inline_a"]
+    assert rules_named[0] == 200 and rules_named[1]["active"] is True
+    assert rules_other == 400
+    assert health_a[0] == 200
+    assert health_a[1]["activeScenario"] == "inline:sim-a-mock"
+    assert health_a[1]["devices"]["SIM-A"]["inline"] is True
+    assert health_a[1]["devices"]["SIM-B"]["inline"] is True
+    assert scenarios_a[0] == 200 and scenarios_a[1]["active"] == "inline:sim-a-mock"
+
+
+def test_health_fresh_query_param_forwards_fresh_to_meta_provider(profile):
+    """`GET /__mock__/health?fresh=1` forwards `fresh=True` to `meta_provider` so postcondition
+    checks bypass the healthy observation TTL cache."""
+    (profile / "profile.json").write_text('{"hosts": []}', encoding="utf-8")
+    config.reload_profile()
+    subject = store.Store()
+    seen: list[bool] = []
+
+    async def meta_with_fresh(*, fresh: bool = False):
+        seen.append(fresh)
+        return await _meta()
+
+    app = control.make_app(subject, meta_with_fresh)
+
+    async def main():
+        async with TestClient(TestServer(app)) as client:
+            r1 = await client.get("/__mock__/health", headers={"Host": config.CONTROL_HOST_HEADER})
+            r2 = await client.get("/__mock__/health?fresh=1", headers={"Host": config.CONTROL_HOST_HEADER})
+            return r1.status, r2.status
+
+    assert asyncio.run(main()) == (200, 200)
+    assert seen == [False, True]
+
+
 def test_device_header_isolates_two_simulators_and_unscoped_writes_refuse(profile):
     (profile / "profile.json").write_text('{"hosts": []}', encoding="utf-8")
     (profile / "scenarios" / "a.json").write_text(
