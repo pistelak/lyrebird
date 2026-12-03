@@ -27,7 +27,9 @@ from dataclasses import dataclass
 import procs
 from ownership import Ref
 
-_KNOWN_PID_CAP = 64
+# Sized for 6+ parallel simulators each running apps, app extensions, and `nsurlsessiond` across
+# relaunches without thrashing the Tier 1 fast-path cache.
+_KNOWN_PID_CAP = 256
 
 
 @dataclass(frozen=True, slots=True)

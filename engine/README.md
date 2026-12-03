@@ -185,11 +185,13 @@ omitted, a single attached simulator is resolved automatically; with zero or mul
 attached, unscoped device-specific calls return **409** `device_required` and an unknown UDID
 returns **404** `unknown_device`.
 
-- `GET /devices` · `POST /devices` (`{"udid", "name", "scenario"?}`) · `DELETE /devices/{udid}` —
+- `GET /devices` · `POST /devices` (`{"udid", "name", "scenario"? | "inlineScenario"?}`) · `DELETE /devices/{udid}` —
   list, attach and detach simulators on the running proxy
-- `DELETE /recent` clears the traffic history (scoped to `X-Lyrebird-Device` when provided); rules,
-  sequence cursors, answer counts and run IDs are preserved. New traffic appears normally and event
-  IDs are not reused.
+- `DELETE /recent` clears the traffic history (scoped to `X-Lyrebird-Device` when provided; returns
+  **409** `device_required` when omitted with 2+ simulators attached); each attached simulator keeps
+  its own bounded ring buffer of 200 entries so parallel simulators cannot evict each other's
+  traffic. Rules, sequence cursors, answer counts and run IDs are preserved. New traffic appears
+  normally and event IDs are not reused.
 - `GET /health` (reports `intercepting` / `proxyUp` / `pacEnabled` / `simBundleId` / `scenarios` /
   `sequences` / `answers` / `loadProblems` / `scenariosNotWhole`, and `pacError` when the PAC could
   not be read — `intercepting` is then unproven, not off — and `journalError` when the session
@@ -250,17 +252,21 @@ returns **404** `unknown_device`.
   counts, for every rule or one named with `{"id": ...}`. Returns `{"scenario": …, "reset": {id:
   runId}}` — the run id per rule is what binds a later assertion to this boundary
 - `GET /overrides` — the rules of the **active scenario**
-- `GET /scenarios` · `PUT /scenarios/active`
+- `GET /scenarios` · `PUT /scenarios/active` · `PUT /scenarios/inline`
   - Each listed scenario carries `group` — its folder, or `""` at the root of `scenarios/`. It is
     derived from the name, never stored: the folder a file sits in *is* the group.
-- To add, change, move or remove a scenario, write, edit, move or delete its file and then
+  - `PUT /scenarios/inline` mounts an ephemeral scenario JSON object strictly on the targeted
+    simulator (`X-Lyrebird-Device`) without writing to disk or disturbing sibling simulators;
+    validation is all-or-nothing and `bodyFile` is refused.
+- To add, change, move or remove a saved scenario, write, edit, move or delete its file and then
   `POST /scenarios/reload` `{"use": …}`. Nothing in the engine writes into a profile.
 - `POST /scenarios/reload` `{"use": …}` (optional) — re-read every scenario file, for a profile
   edited outside the engine. All or nothing: any problem is **409**
   `{"error": "reload_refused", "problems": [...]}` and the proxy goes on serving what it already
   had. Stricter than startup, which is lenient because it has no earlier state to keep. **Run
-  evidence does not survive it** — the scenarios are read fresh, so answer counts, cursors and run
-  ids from before the reload belong to nothing. If the active scenario is no longer on disk the
+  evidence is reset only for simulators whose active scenario changed on disk or was switched via
+  `use`** — sibling simulators running unchanged profile scenarios or ephemeral inline scenarios
+  keep their answer counts, cursors and run ids. If an active disk scenario is no longer on disk the
   reload refuses rather than falling back to `default`; `use` names its replacement.
 
 A rule that fails validation is reported-and-dropped when its file is read, naming the rule and the

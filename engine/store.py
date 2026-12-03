@@ -59,7 +59,8 @@ class UnknownScenario(LookupError):
 
 @dataclass
 class DeviceState:
-    """Per-simulator runtime state: which scenario it runs, and its own cursors/answer counters.
+    """Per-simulator runtime state: which scenario it runs, its own cursors/answer counters, and its
+    own bounded recent-traffic ring buffer.
 
     `attachment_id` is minted per attachment so an in-flight delay or patch started before detach
     cannot apply after the same UDID is detached and reattached.
@@ -70,6 +71,8 @@ class DeviceState:
     active_name: str = "default"
     runtime: dict[str, dict] = field(default_factory=dict)
     attachment_id: str = field(default_factory=lambda: secrets.token_hex(8))
+    inline_scenario: dict | None = None
+    recent: deque[tuple[int, dict]] = field(default_factory=lambda: deque(maxlen=config.RECENT_CAP))
 
 
 def safe_component(name: object, kind: str = "name") -> str:
@@ -369,6 +372,49 @@ def _now_iso() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def _scenario_content_key(scenario: dict) -> tuple[str, dict[str, bytes]]:
+    """Canonical wire-behaviour fingerprint of a loaded scenario: overrides + bodyFile bytes.
+
+    Used by `reload_scenarios` to tell whether a device's active scenario actually changed on disk,
+    so reloading after adding or editing another file does not wipe unaffected simulators' run ids,
+    answer counts or sequence cursors.
+    """
+    overrides_json = json.dumps(scenario.get("overrides") or [], sort_keys=True, separators=(",", ":"))
+    files = dict(scenario.get("_files") or {})
+    return overrides_json, files
+
+
+def validate_inline_scenario(raw: object) -> dict:
+    """Validate and normalise an ephemeral per-simulator scenario payload (all-or-nothing).
+
+    Inline scenarios live only in memory on one `DeviceState`: they never write to the profile and
+    never read host files (`bodyFile` is refused so an unauthenticated loopback API cannot read
+    arbitrary paths). Any validation problem raises `ValueError` rather than silently dropping rules.
+    """
+    if not isinstance(raw, dict):
+        raise ValueError("scenario must be a JSON object")
+    raw_name = raw.get("name")
+    if raw_name is None:
+        display_name = "inline"
+    elif isinstance(raw_name, str) and raw_name.strip():
+        display_name = f"inline:{safe_component(raw_name.strip(), 'scenario name')}"
+    else:
+        raise ValueError("inline scenario name must be a non-empty string when provided")
+
+    scenario = rules.normalise_scenario(raw, display_name)
+    problems = scenario.pop("_problems", [])
+    if problems:
+        raise ValueError("; ".join(problems))
+    for override in scenario["overrides"]:
+        if override.get("bodyFile") is not None:
+            raise ValueError(
+                f"override {override['id']!r}: bodyFile is not supported in inline scenarios; "
+                f"use an inline body or a profile scenario file"
+            )
+    scenario["_files"] = {}
+    return scenario
+
+
 def _empty_scenario(name: str) -> dict:
     return {
         "schemaVersion": 1,
@@ -456,10 +502,14 @@ class Store:
     def __init__(self) -> None:
         self.scenarios: dict[str, dict] = {}
         self.devices: dict[str, DeviceState] = {}
-        self.recent: deque[dict] = deque(maxlen=config.RECENT_CAP)
-        # Numbers the entries in `recent`, so each one has a name a client can hold on to. Not
-        # persisted and deliberately not unique across runs: the list itself lives and dies with the
-        # proxy process, and an id that outlived it would be a promise this store cannot keep.
+        # Unattributed traffic (Mac host tools, unattached simulators, or entries recorded without
+        # an attached device). Each attached simulator holds its own bounded `RECENT_CAP` deque on
+        # `DeviceState.recent` so parallel simulators cannot evict each other's diagnostics.
+        self._unattributed_recent: deque[tuple[int, dict]] = deque(maxlen=config.RECENT_CAP)
+        # Numbers every recent entry across devices and unattributed traffic so each one has a
+        # stable identity (`evt-N`) and unscoped merges sort in exact arrival order. Not persisted
+        # and deliberately not unique across runs: the list itself lives and dies with the proxy
+        # process, and an id that outlived it would be a promise this store cannot keep.
         self._recent_seq = 0
         self.load_problems: list[str] = []
         # The same problems, keyed by the scenario each belongs to. A diagnostic string cannot be
@@ -569,14 +619,31 @@ class Store:
             raise ValueError(f"invalid simulator udid {udid!r}")
         return udid
 
-    def attach_device(self, udid: str, name: str, scenario: str = "default") -> DeviceState:
+    def attach_device(
+        self,
+        udid: str,
+        name: str,
+        scenario: str = "default",
+        *,
+        inline_scenario: object | None = None,
+    ) -> DeviceState:
         """Attach a simulator to this proxy with its own active scenario and runtime state."""
         clean_udid = self._validate_udid(udid)
         if not isinstance(name, str) or not name.strip():
             raise ValueError("simulator name must be a non-empty string")
-        scenario_parts(scenario)
         if clean_udid in self.devices:
             raise DeviceAlreadyAttached(f"simulator '{clean_udid}' is already attached")
+        if inline_scenario is not None:
+            validated = validate_inline_scenario(inline_scenario)
+            state = DeviceState(
+                udid=clean_udid,
+                name=name.strip(),
+                active_name=validated["name"],
+                inline_scenario=validated,
+            )
+            self.devices[clean_udid] = state
+            return state
+        scenario_parts(scenario)
         if scenario not in self.scenarios:
             raise UnknownScenario(f"no scenario named '{scenario}' in this profile")
         state = DeviceState(udid=clean_udid, name=name.strip(), active_name=scenario)
@@ -626,18 +693,39 @@ class Store:
         return None
 
     def _activate(self, device_state: DeviceState, name: str) -> None:
-        """The one place a device's `active_name` changes.
+        """The one place a device's `active_name` changes to a profile scenario.
 
-        Switching scenarios replaces the device's runtime map, so a scenario always begins at its
-        first step and any patch slot captured before the switch is orphaned — see `credit`.
+        Switching scenarios clears any inline scenario and replaces the device's runtime map, so a
+        scenario always begins at its first step and any patch slot captured before the switch is
+        orphaned — see `credit`.
         """
+        device_state.inline_scenario = None
         device_state.active_name = name
         device_state.runtime = {}
+
+    def set_inline_scenario(self, raw: object, *, device: str | None = None) -> dict:
+        """Mount an ephemeral inline scenario on one attached simulator without touching disk or
+        sibling simulators. Validates completely before mutating state."""
+        state = self.resolve_device(device)
+        validated = validate_inline_scenario(raw)
+        state.inline_scenario = validated
+        state.active_name = validated["name"]
+        state.runtime = {}
+        overrides = validated["overrides"]
+        return {
+            "active": state.active_name,
+            "simulator": state.udid,
+            "inline": True,
+            "overrideCount": len(overrides),
+            "ruleIds": [override["id"] for override in overrides],
+        }
 
     # MARK: - Active scenario / overrides
 
     def active_scenario(self, device: str | None = None) -> dict:
         state = self.resolve_device(device)
+        if state.inline_scenario is not None:
+            return state.inline_scenario
         if state.active_name not in self.scenarios:
             self.scenarios.setdefault("default", _empty_scenario("default"))
             self._activate(state, "default")
@@ -826,6 +914,7 @@ class Store:
                 "udid": state.udid,
                 "name": state.name,
                 "activeScenario": state.active_name,
+                "inline": state.inline_scenario is not None,
                 "overrideCount": len(self.active_overrides(udid)),
                 "sequences": sequences,
                 "answers": answers,
@@ -902,9 +991,9 @@ class Store:
         worked. Startup stays lenient by contrast — it has no earlier state to keep, and refusing
         there would mean a profile with one bad file could not be served at all.
 
-        Prior run evidence does not survive for any attached device: every device's runtime is
-        cleared on reload, so `answer_states` reports `runId: None` and a slot captured before the
-        reload credits nobody.
+        Run evidence is reset only for devices whose active scenario changed on disk or was
+        explicitly switched via `use`: sibling simulators serving an unchanged profile scenario or
+        an ephemeral inline scenario keep their run ids, answer counts and sequence cursors.
         """
         scenarios, problems, on_disk, stamps = self._read_snapshot()
         if problems:
@@ -915,7 +1004,11 @@ class Store:
         if normalized_use is not None or device is not None:
             target_device = self.resolve_device(device)
 
-        targets = {udid: state.active_name for udid, state in self.devices.items()}
+        # Devices running an ephemeral inline scenario stay on it unless explicitly switched via `use`.
+        targets: dict[str, str | None] = {
+            udid: (None if state.inline_scenario is not None else state.active_name)
+            for udid, state in self.devices.items()
+        }
         if target_device is not None and normalized_use is not None:
             targets[target_device.udid] = normalized_use
 
@@ -924,6 +1017,8 @@ class Store:
         # to an empty scenario. A `default` that was never on disk is the ordinary case — the
         # bundled examples ship no `default.json` — and stays reloadable.
         for udid, target in targets.items():
+            if target is None:
+                continue
             if target not in on_disk and not (target == "default" and "default" not in self._disk_names):
                 who = f" (active on {self.devices[udid].name})" if len(self.devices) > 1 else ""
                 raise ReloadRefused(
@@ -935,6 +1030,7 @@ class Store:
         if "default" not in scenarios:
             scenarios["default"] = _empty_scenario("default")
 
+        old_scenarios = self.scenarios
         self.scenarios = scenarios
         self._disk_names = on_disk
         # Here and not earlier: a refused reload keeps serving the old snapshot, so the old stamps
@@ -942,12 +1038,31 @@ class Store:
         self._stamps = stamps
         self.load_problems = []
         self.scenarios_not_whole = {}
+
+        reset_devices: list[str] = []
         for udid, target in targets.items():
-            self._activate(self.devices[udid], target)
+            if target is None:
+                continue
+            state = self.devices[udid]
+            switched = target_device is not None and target_device.udid == udid and normalized_use is not None
+            old_scenario = old_scenarios.get(state.active_name) if state.inline_scenario is None else None
+            new_scenario = scenarios.get(target)
+            content_changed = (
+                old_scenario is None
+                or new_scenario is None
+                or _scenario_content_key(old_scenario) != _scenario_content_key(new_scenario)
+            )
+            if switched or content_changed:
+                self._activate(state, target)
+                reset_devices.append(udid)
+            else:
+                state.active_name = target
+
         active = target_device.active_name if target_device is not None else self.active_name
         return {
             "active": active,
             "reloaded": len(self.scenarios),
+            "resetDevices": reset_devices,
             "scenarios": self.list_scenarios(device)["scenarios"],
         }
 
@@ -965,20 +1080,36 @@ class Store:
         `{"id": None}` would leave a row nothing can select at all — one list with two rows under
         one name is worse than no id — see test_a_recent_id_replaces_whatever_the_caller_supplied.
         Onto a copy, so an id is not written back into a dict the caller still holds.
+
+        Entries attributed to an attached simulator go into that simulator's own `RECENT_CAP` deque
+        so parallel simulators cannot evict each other's traffic history.
         """
         self._recent_seq += 1
-        self.recent.appendleft({"time": _now_iso(), **entry, "id": f"evt-{self._recent_seq}"})
+        seq = self._recent_seq
+        recorded = {"time": _now_iso(), **entry, "id": f"evt-{seq}"}
+        sim_udid = entry.get("simulator")
+        if isinstance(sim_udid, str) and sim_udid in self.devices:
+            self.devices[sim_udid].recent.appendleft((seq, recorded))
+        else:
+            self._unattributed_recent.appendleft((seq, recorded))
 
     def clear_recent(self, device: str | None = None) -> None:
-        if device is None:
-            self.recent.clear()
+        if device is not None:
+            self.resolve_device(device).recent.clear()
             return
-        state = self.resolve_device(device)
-        kept = [entry for entry in self.recent if entry.get("simulator") != state.udid]
-        self.recent = deque(kept, maxlen=config.RECENT_CAP)
+        if len(self.devices) > 1:
+            raise DeviceRequired(
+                f"{len(self.devices)} simulators are attached ({self._attached_listing()}); pass --simulator <udid>"
+            )
+        for state in self.devices.values():
+            state.recent.clear()
+        self._unattributed_recent.clear()
 
     def recent_list(self, device: str | None = None) -> list[dict]:
-        if device is None:
-            return list(self.recent)
-        state = self.resolve_device(device)
-        return [entry for entry in self.recent if entry.get("simulator") == state.udid]
+        if device is not None:
+            return [entry for _seq, entry in self.resolve_device(device).recent]
+        merged: list[tuple[int, dict]] = list(self._unattributed_recent)
+        for state in self.devices.values():
+            merged.extend(state.recent)
+        merged.sort(key=lambda item: item[0], reverse=True)
+        return [entry for _seq, entry in merged]

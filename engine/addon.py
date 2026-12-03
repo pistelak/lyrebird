@@ -12,6 +12,7 @@ import asyncio
 import json
 import logging
 import os
+import time
 from datetime import UTC, datetime
 
 from mitmproxy import connection, ctx, http, tls
@@ -37,6 +38,11 @@ _log = logging.getLogger("lyrebird")
 # CLI's 1.5s read timeout (`api._get_json`), because the CLI reads a silent health as a dead proxy —
 # so health answering late is the same failure as health not answering.
 _OBSERVE_DEADLINE = 1.0
+# Healthy (`intercepting=True`, error-free) OS observations are reused for this many seconds so
+# parallel simulators and the menu bar polling `/health` share one `networksetup`/`route` probe
+# instead of spawning subprocesses on every poll. Unhealthy or unproven observations are never
+# cached, so `up` sees PAC installation and journal recovery immediately.
+_OBSERVE_TTL = 1.5
 # How long `client_connected` waits for socket-to-simulator attribution before failing safe to
 # unattributed passthrough.
 _ATTRIBUTION_TIMEOUT = 2.0
@@ -80,6 +86,7 @@ class Lyrebird:
         # changes, so the last known name is a better answer than None — and None is what a fresh
         # proxy honestly has.
         self._observation: asyncio.Future[_Observation] | None = None
+        self._cached_observation: tuple[float, _Observation] | None = None
         self._last_service: str | None = None
 
     # MARK: - Lifecycle
@@ -110,7 +117,7 @@ class Lyrebird:
         for problem in self.store.load_problems:
             _log.warning("%s", problem)
 
-    async def _meta(self) -> dict:
+    async def _meta(self, *, fresh: bool = False) -> dict:
         """The health fields that describe the machine, read off the event loop and bounded.
 
         `_observe` shells out to `networksetup` (and possibly `route`), which mitmproxy's loop also
@@ -119,25 +126,41 @@ class Lyrebird:
         "no proxy", so a `/health` that blocks is a live proxy reported as dead. An observation
         that overruns is reported as a `pacError`, which is what any other unreadable PAC looks
         like.
+
+        Pass `fresh=True` (surfaced by `GET /__mock__/health?fresh=1`, used by `up`'s final
+        postcondition check) to bypass both `_OBSERVE_TTL` and any pre-existing in-flight
+        observation so journal or PAC changes written just before the check are never masked.
         """
-        observation = self._observation
-        if observation is None or observation.done():
-            # One at a time: ten polls against a stuck `networksetup` join the one observation
-            # already in flight rather than each stranding a worker thread of their own.
-            observation = asyncio.ensure_future(asyncio.to_thread(self._observe))
-            self._observation = observation
-            observation.add_done_callback(self._forget_observation)
-        try:
-            # Shielded: the deadline gives up on *this* answer, not on the observation — cancelling
-            # it would leave the next poll starting another thread against the same stuck command.
-            service, intercepting, pac_error, journal_error = await asyncio.wait_for(
-                asyncio.shield(observation), timeout=_OBSERVE_DEADLINE
-            )
-        except TimeoutError:
-            service, intercepting, journal_error = self._last_service, False, None
-            pac_error = f"PAC read did not finish within {_OBSERVE_DEADLINE}s"
+        cached = None if fresh else self._cached_observation
+        if cached is not None and (time.monotonic() - cached[0]) < _OBSERVE_TTL:
+            service, intercepting, pac_error, journal_error = cached[1]
         else:
-            self._last_service = service
+            if fresh:
+                observation: asyncio.Future[_Observation] = asyncio.ensure_future(asyncio.to_thread(self._observe))
+            else:
+                existing = self._observation
+                if existing is None or existing.done():
+                    # One at a time: ten polls against a stuck `networksetup` join the one
+                    # observation already in flight rather than each stranding a worker thread.
+                    existing = asyncio.ensure_future(asyncio.to_thread(self._observe))
+                    self._observation = existing
+                    existing.add_done_callback(self._forget_observation)
+                observation = existing
+            try:
+                # Shielded: the deadline gives up on *this* answer, not on the observation — cancelling
+                # it would leave the next poll starting another thread against the same stuck command.
+                service, intercepting, pac_error, journal_error = await asyncio.wait_for(
+                    asyncio.shield(observation), timeout=_OBSERVE_DEADLINE
+                )
+            except TimeoutError:
+                service, intercepting, journal_error = self._last_service, False, None
+                pac_error = f"PAC read did not finish within {_OBSERVE_DEADLINE}s"
+            else:
+                self._last_service = service
+                if intercepting and pac_error is None and journal_error is None:
+                    self._cached_observation = (time.monotonic(), (service, intercepting, pac_error, journal_error))
+                else:
+                    self._cached_observation = None
         meta = {
             "proxyUp": True,
             "intercepting": intercepting,  # PAC enabled AND pointing at us — not merely "process alive"

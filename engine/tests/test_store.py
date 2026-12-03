@@ -1095,9 +1095,9 @@ def test_reload_with_use_selects_the_replacement_and_writes_the_pointer(profile)
 
 
 def test_reload_invalidates_prior_run_evidence(profile):
-    """The scenarios are new objects with no runtime slots, so a slot captured before the reload
-    credits nobody — the same rule `reset_runtime` relies on."""
-    _scenario(profile, "default", {"id": "rule", "mode": "replace", "status": 200})
+    """When a scenario file changes on disk, reloading replaces it and orphans any slot captured
+    before the reload — the same rule `reset_runtime` relies on."""
+    file = _scenario(profile, "default", {"id": "rule", "mode": "replace", "status": 200})
     subject = make_store(profile)
     slot = subject.answer_slot("rule")
     before = slot["runId"]
@@ -1105,14 +1105,100 @@ def test_reload_invalidates_prior_run_evidence(profile):
     store.credit(slot)
     assert slot["answers"] == 1, "the slot is live before the reload"
 
-    subject.reload_scenarios()
+    file.write_text(json.dumps({"overrides": [{"id": "rule", "mode": "replace", "status": 503}]}), encoding="utf-8")
+    result = subject.reload_scenarios()
 
+    assert result["resetDevices"] == ["SIM-1"]
     after = subject.answer_slot("rule")
-    assert after["runId"] != before, "a fresh scenario carries a fresh run"
+    assert after["runId"] != before, "a changed scenario carries a fresh run"
     store.credit(slot)
     # `credit` counts into `answers`; asserting on `serves` passed whatever the reload did.
     assert after["answers"] == 0, "a slot captured before the reload credits nobody"
     assert slot["answers"] == 2, "the orphaned slot is mutated, and nothing can reach it"
+
+
+def test_reload_invalidates_run_evidence_when_body_file_bytes_change(profile):
+    """A `bodyFile` edited in place keeps the same JSON overrides while changing wire bytes, so the
+    device serving it must still have its run evidence invalidated on reload."""
+    asset = profile / "scenarios" / "banner.png"
+    asset.write_bytes(b"v1-bytes")
+    _scenario(
+        profile,
+        "default",
+        {
+            "id": "banner",
+            "mode": "replace",
+            "match": {"path": "/mock-assets/banner.png"},
+            "bodyFile": "banner.png",
+            "headers": {"Content-Type": "image/png"},
+        },
+    )
+    subject = make_store(profile)
+    before = subject.answer_slot("banner")["runId"]
+
+    asset.write_bytes(b"v2-bytes")
+    result = subject.reload_scenarios()
+
+    assert result["resetDevices"] == ["SIM-1"]
+    assert subject.answer_slot("banner")["runId"] != before
+    assert subject.file_body("banner") == b"v2-bytes"
+
+
+def test_reload_preserves_run_evidence_for_unchanged_and_inline_devices(profile):
+    """Reloading the profile after adding or editing one scenario must not wipe run ids, answer
+    counts or sequence cursors on sibling simulators whose active scenarios did not change."""
+    _scenario(profile, "scen-a", SEQ)
+    file_b = _scenario(profile, "scen-b", {"id": "ovr_b", "mode": "replace", "status": 200})
+    subject = make_store(profile, attach=False)
+    subject.attach_device("SIM-A", "iPhone A", "scen-a")
+    subject.attach_device("SIM-B", "iPhone B", "scen-b")
+    subject.attach_device(
+        "SIM-C",
+        "iPhone C",
+        inline_scenario={
+            "name": "scratch-c",
+            "overrides": [{"id": "ovr_c", "mode": "replace", "status": 201, "match": {"path": "/api/c"}}],
+        },
+    )
+
+    # Advance and credit all three devices before the reload.
+    override_a = subject.find_override("GET", "/api/items", {}, "", device="SIM-A")
+    subject.resolve_override(override_a, device="SIM-A")
+    store.credit(subject.answer_slot("seq", device="SIM-A"))
+    subject.bump_selected(override_a, device="SIM-A")
+    run_a_before = subject.sequence_states("SIM-A")[0]["runId"]
+
+    slot_b = subject.answer_slot("ovr_b", device="SIM-B")
+    store.credit(slot_b)
+    run_b_before = slot_b["runId"]
+
+    slot_c = subject.answer_slot("ovr_c", device="SIM-C")
+    store.credit(slot_c)
+    run_c_before = slot_c["runId"]
+
+    # Edit scen-b and add a new file; scen-a is untouched and SIM-C is inline.
+    file_b.write_text(json.dumps({"overrides": [{"id": "ovr_b", "mode": "replace", "status": 503}]}), encoding="utf-8")
+    _scenario(profile, "scen-d", {"id": "ovr_d", "mode": "replace", "status": 200})
+
+    result = subject.reload_scenarios()
+
+    assert result["resetDevices"] == ["SIM-B"]
+    assert subject.sequence_states("SIM-A")[0]["runId"] == run_a_before
+    assert subject.sequence_states("SIM-A")[0]["nextStep"] == 2
+    assert subject.answer_states("SIM-A")[0]["count"] == 1
+    assert subject.answer_states("SIM-B")[0]["runId"] is None
+    assert subject.answer_states("SIM-B")[0]["count"] == 0
+    assert run_b_before != subject.answer_slot("ovr_b", device="SIM-B")["runId"]
+    assert subject.active_scenario("SIM-C")["name"] == "inline:scratch-c"
+    assert subject.answer_states("SIM-C")[0]["runId"] == run_c_before
+    assert subject.answer_states("SIM-C")[0]["count"] == 1
+
+    # Explicitly reloading with `use` resets only the targeted device and leaves siblings intact.
+    switched = subject.reload_scenarios(use="scen-d", device="SIM-B")
+    assert switched["resetDevices"] == ["SIM-B"]
+    assert subject.active_scenario("SIM-B")["name"] == "scen-d"
+    assert subject.sequence_states("SIM-A")[0]["runId"] == run_a_before
+    assert subject.answer_states("SIM-C")[0]["runId"] == run_c_before
 
 
 def test_a_scenario_file_edited_after_load_is_reported_stale(profile):
@@ -1259,3 +1345,87 @@ def test_recent_list_and_clear_recent_scope_by_device(profile):
     assert subject.recent_list("SIM-A") == []
     assert [e["path"] for e in subject.recent_list("SIM-B")] == ["/b"]
     assert len(subject.recent_list()) == 2
+
+
+def test_per_device_recent_buffers_prevent_sibling_eviction_and_unscoped_clear_refuses(profile):
+    """Each attached simulator gets its own `RECENT_CAP` ring buffer so a noisy slot cannot evict a
+    sibling's diagnostics, and unscoped `clear_recent` refuses when 2+ simulators are attached."""
+    subject = make_store(profile, attach=False)
+    subject.attach_device("SIM-A", "iPhone A")
+    subject.attach_device("SIM-B", "iPhone B")
+
+    subject.record_recent({"method": "GET", "path": "/a-early", "simulator": "SIM-A"})
+    for idx in range(config.RECENT_CAP + 40):
+        subject.record_recent({"method": "GET", "path": f"/b-{idx}", "simulator": "SIM-B"})
+
+    assert [e["path"] for e in subject.recent_list("SIM-A")] == ["/a-early"]
+    assert len(subject.recent_list("SIM-B")) == config.RECENT_CAP
+    # Unscoped list merges newest-first across devices without truncating SIM-A out.
+    unscoped = subject.recent_list()
+    assert unscoped[0]["path"] == f"/b-{config.RECENT_CAP + 39}"
+    assert unscoped[-1]["path"] == "/a-early"
+
+    with pytest.raises(store.DeviceRequired):
+        subject.clear_recent()
+
+    subject.detach_device("SIM-B")
+    assert [e["path"] for e in subject.recent_list()] == ["/a-early"]
+
+    # With 1 device attached, unscoped clear clears both the sole device and unattributed entries.
+    subject.record_recent({"method": "GET", "path": "/unattr", "simulator": None})
+    assert len(subject.recent_list()) == 2
+    subject.clear_recent()
+    assert subject.recent_list() == []
+
+    # With 0 devices attached, unscoped clear clears unattributed entries safely.
+    subject.detach_device("SIM-A")
+    subject.record_recent({"method": "GET", "path": "/host-only", "simulator": None})
+    assert [e["path"] for e in subject.recent_list()] == ["/host-only"]
+    subject.clear_recent()
+    assert subject.recent_list() == []
+
+
+def test_inline_scenario_validation_isolation_and_refusals(profile):
+    """Inline scenarios validate all-or-nothing, forbid `bodyFile`, stay scoped to one device, and
+    leave the previous scenario untouched on any refusal."""
+    _scenario(profile, "scen-a", {"id": "ovr_a", "mode": "replace", "status": 200, "match": {"path": "/api/a"}})
+    subject = make_store(profile, attach=False)
+    subject.attach_device("SIM-A", "iPhone A", "scen-a")
+    subject.attach_device("SIM-B", "iPhone B", "scen-a")
+    slot_a = subject.answer_slot("ovr_a", device="SIM-A")
+    store.credit(slot_a)
+    slot_b = subject.answer_slot("ovr_a", device="SIM-B")
+    store.credit(slot_b)
+
+    # Invalid payloads (bad override, duplicate id, bodyFile, bad name) refuse without mutating SIM-A.
+    for bad in (
+        "not-an-object",
+        {"name": "", "overrides": []},
+        {"name": "../escape", "overrides": []},
+        {"overrides": [{"mode": "replace", "statsu": 503}]},
+        {"overrides": [{"id": "dup", "mode": "replace"}, {"id": "dup", "mode": "replace"}]},
+        {"overrides": [{"id": "f", "mode": "replace", "bodyFile": "x.png", "headers": {"Content-Type": "image/png"}}]},
+    ):
+        with pytest.raises(ValueError):
+            subject.set_inline_scenario(bad, device="SIM-A")
+    assert subject.active_scenario("SIM-A")["name"] == "scen-a"
+    assert subject.answer_states("SIM-A")[0]["count"] == 1
+
+    # Valid inline payload replaces SIM-A only, derives missing ids, and preserves SIM-B.
+    applied = subject.set_inline_scenario(
+        {"name": "quick-test", "overrides": [{"mode": "replace", "status": 503, "match": {"path": "/api/orders"}}]},
+        device="SIM-A",
+    )
+    assert applied["active"] == "inline:quick-test"
+    assert applied["inline"] is True
+    assert applied["overrideCount"] == 1
+    assert len(applied["ruleIds"]) == 1 and applied["ruleIds"][0].startswith("ovr_")
+    assert subject.device_summaries()["SIM-A"]["inline"] is True
+    assert subject.device_summaries()["SIM-B"]["inline"] is False
+    assert subject.active_scenario("SIM-B")["name"] == "scen-a"
+    assert subject.answer_states("SIM-B")[0]["count"] == 1
+
+    # Switching back to a profile scenario clears inline state cleanly.
+    assert subject.set_active("scen-a", device="SIM-A") is True
+    assert subject.device_summaries()["SIM-A"]["inline"] is False
+    assert subject.active_scenario("SIM-A")["name"] == "scen-a"

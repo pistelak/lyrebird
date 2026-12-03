@@ -105,3 +105,56 @@ def test_recent_shows_connect_host_in_human_output_and_preserves_json_fields(sen
     as_json = _run(scenario.recent, "--json")
     assert as_json.exit_code == 0, as_json.output
     assert json.loads(as_json.output) == entries
+
+
+def test_scenario_reload_notes_preserved_evidence_when_no_device_was_reset(sent):
+    sent["answers"][("/__mock__/scenarios/reload", "POST")] = {
+        "reloaded": 3,
+        "active": "default",
+        "resetDevices": [],
+    }
+
+    result = _run(scenario.scenario_reload)
+
+    assert result.exit_code == 0
+    assert "run evidence preserved" in result.output
+
+
+def test_apply_reads_file_and_stdin_and_refuses_bad_payloads_before_calling_api(sent, monkeypatch, tmp_path):
+    import json
+
+    import supervisor
+
+    monkeypatch.setattr(supervisor, "_resolve_device_for_command", lambda selector: selector)
+    mock_file = tmp_path / "temp-mock.json"
+    payload = {
+        "name": "temp-mock",
+        "overrides": [{"id": "ovr_1", "mode": "replace", "status": 503, "match": {"path": "/api/v1/orders"}}],
+    }
+    mock_file.write_text(json.dumps(payload), encoding="utf-8")
+    sent["answers"][("/__mock__/scenarios/inline", "PUT")] = {
+        "active": "inline:temp-mock",
+        "simulator": "SIM-A",
+        "inline": True,
+        "overrideCount": 1,
+        "ruleIds": ["ovr_1"],
+    }
+
+    res = _run(scenario.apply, str(mock_file), "--simulator", "SIM-A")
+    assert res.exit_code == 0, res.output
+    assert "active: inline:temp-mock (1 override(s))" in res.output
+    assert sent["calls"][0] == ("/__mock__/scenarios/inline", "PUT", payload, "SIM-A")
+
+    res_stdin = CliRunner().invoke(scenario.apply, ["-", "--json"], input=json.dumps(payload))
+    assert res_stdin.exit_code == 0, res_stdin.output
+    assert json.loads(res_stdin.output)["ruleIds"] == ["ovr_1"]
+
+    # Invalid file (unknown field / bodyFile / missing file) fails locally without calling API.
+    before_calls = len(sent["calls"])
+    bad_file = tmp_path / "bad.json"
+    bad_file.write_text(json.dumps({"overrides": [{"mode": "replace", "statsu": 500}]}), encoding="utf-8")
+    bad = _run(scenario.apply, str(bad_file))
+    missing = _run(scenario.apply, str(tmp_path / "nope.json"))
+    assert bad.exit_code == 1
+    assert missing.exit_code == 1
+    assert len(sent["calls"]) == before_calls

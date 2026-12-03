@@ -142,8 +142,11 @@ Several agents sharing the **same profile** can run side by side, each on its ow
   (for example, relaunch fails), `up` detaches only `Y` and keeps `X` running; if rollback reports
   incomplete cleanup, run `lyrebird down --simulator Y` to finish cleaning up `Y` without disturbing `X`.
 - **Work:** each agent passes `--simulator <udid>` (or exports `LYREBIRD_SIMULATOR=<udid>`) to
-  `use`, `reset`, `prove`, `assert-answered`, `sequence wait`, `relaunch` and `status`. Traffic
-  from `Y` never credits a run on `X` or advances `X`'s sequences.
+  `use`, `apply`, `reset`, `prove`, `assert-answered`, `sequence wait`, `relaunch` and `status`.
+  Traffic from `Y` never credits a run on `X` or advances `X`'s sequences, and each simulator keeps
+  its own 200-entry `recent` ring buffer. For ad-hoc or temporary mocks, use `up --use-file PATH`
+  or `apply PATH` (or `apply -` from stdin) to mount an ephemeral scenario strictly on your
+  simulator without writing into the shared profile or reloading siblings.
 - **Detach:** each agent runs `down --simulator <udid>` on its own exit path. Detaching `X` leaves
   `Y` intercepting; detaching the last live simulator stops the proxy and restores the previous PAC
   settings (shut-down siblings are reaped automatically, and a proven-dead proxy triggers full PAC
@@ -365,10 +368,11 @@ it, then `scenario reload` — and `validate` fails naming the rule and the file
 
 Files are picked up when the proxy starts, so a scenario file written while Lyrebird is running is
 not there yet. `lyrebird --profile PATH scenario reload` re-reads them without a restart; it refuses
-whole if any file cannot be read, and **it resets run evidence**, so `lyrebird reset` and any
-`assert-answered --run` boundary come after it, not before. A restart of your own session
-(`down && up --use orders-outage`) is the other way, and is the lenient one: startup keeps the rules
-it can where reload refuses.
+whole if any file cannot be read, and **resets run evidence for any simulator whose active scenario
+changed on disk (or was switched via `--use`)**, while preserving run evidence and sequence cursors
+on sibling simulators whose active scenarios did not change (including ephemeral inline scenarios).
+A restart of your own session (`down && up --use orders-outage`) is the other way, and is the
+lenient one: startup keeps the rules it can where reload refuses.
 
 **Check the file before you start anything.** A file the proxy cannot read whole does not stop it
 starting: it keeps the rules it can, reports the rest to its log, and runs. So a scenario can be
@@ -533,22 +537,34 @@ If a rule advances when you did not expect it to, the fix is usually a narrower 
 
 ## Working on a scenario without disturbing anyone
 
-A profile is shared state. If it belongs to a person or a team, do not edit their scenarios. This is
-for a session you started; `reload --use` and `use` switch the running session's scenario, so on
-another agent's session wait for its `down` instead.
+A profile is shared state. If it belongs to a person or a team — or when sibling agents share the
+same profile on other simulators — prefer an **ephemeral per-simulator scenario** over editing the
+shared `scenarios/` directory:
 
 ```bash
-lyrebird status --json                                  # note activeScenario before you touch anything
-cp PATH/scenarios/orders-outage.json PATH/scenarios/agent-scratch.json   # start from a copy
-lyrebird scenario reload --use agent-scratch            # re-read the files, and activate it
-# …work…
-lyrebird use orders-outage                              # put back what you found
-rm PATH/scenarios/agent-scratch.json                    # and take the copy away again
-lyrebird scenario reload
+# Before launching the app (from any local JSON file outside the profile):
+lyrebird --profile PATH --simulator <udid> up --use-file /tmp/agent-mock.json
+
+# Or on an already-attached simulator (file path, or `-` to read JSON from stdin):
+lyrebird --profile PATH --simulator <udid> apply /tmp/agent-mock.json
+lyrebird --profile PATH --simulator <udid> apply - --json <<'EOF'
+{
+  "name": "orders-503",
+  "overrides": [
+    { "id": "ovr_orders", "match": { "method": "GET", "path": "/api/v1/orders/*" },
+      "mode": "replace", "status": 503, "body": { "error": "unavailable" } }
+  ]
+}
+EOF
 ```
 
-`scenario reload` refuses on any problem and publishes nothing, so a copy that did not land is a
-refusal rather than a scenario that mysteriously does nothing.
+Ephemeral scenarios live only in memory on that simulator: nothing is written to the profile,
+sibling simulators keep their scenarios, cursors and run ids untouched, validation is all-or-nothing
+(and `bodyFile` is refused), and switching back with `use NAME` clears the inline scenario.
+
+When you *do* edit saved profile scenarios, `lyrebird --profile PATH scenario reload` refuses whole
+on any problem and resets run evidence only for simulators whose active scenario changed on disk (or
+was switched with `--use`).
 
 `assert-answered` refuses an id it cannot find rather than reporting zero answers for it, for the
 same reason: a typo and a rule that never fired need completely different fixes.

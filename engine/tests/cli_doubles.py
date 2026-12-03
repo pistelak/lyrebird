@@ -507,16 +507,29 @@ class FakeHealth:
             body = json.loads((request.data or b"{}").decode())
             udid = body.get("udid", "")
             name = body.get("name", "")
-            scen = body.get("scenario", "default")
+            inline = body.get("inlineScenario")
+            if inline is not None:
+                import store
+
+                validated = store.validate_inline_scenario(inline)
+                scen = validated["name"]
+                count = len(validated["overrides"])
+            else:
+                scen = body.get("scenario", "default")
+                count = 0
             self.attached[udid] = {
                 "udid": udid,
                 "name": name,
                 "activeScenario": scen,
-                "overrideCount": 0,
+                "inline": inline is not None,
+                "overrideCount": count,
                 "sequences": [],
                 "answers": [],
             }
-            return _Response({"udid": udid, "name": name, "activeScenario": scen})
+            resp = {"udid": udid, "name": name, "activeScenario": scen}
+            if inline is not None:
+                resp["inline"] = True
+            return _Response(resp)
         if parsed.path.startswith("/__mock__/devices/") and method == "DELETE":
             udid = parsed.path.rsplit("/", 1)[-1]
             self.attached.pop(udid, None)

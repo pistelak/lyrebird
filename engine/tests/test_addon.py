@@ -1130,6 +1130,60 @@ def test_health_reports_an_observation_that_overran_as_an_unread_pac(monkeypatch
     assert "did not finish" in meta["pacError"]
 
 
+def test_health_caches_healthy_observation_within_ttl_and_never_caches_unhealthy(monkeypatch, hosts):
+    """Healthy observations are reused across parallel `/health` polls within `_OBSERVE_TTL`, while
+    unhealthy (`intercepting=False` or errors) are never cached so `up` sees PAC installation and
+    recovery immediately."""
+    calls = {"count": 0}
+    state = {"intercepting": False, "pac_error": None, "journal_error": None}
+    clock = {"now": 100.0}
+
+    subject = addon.Lyrebird()
+
+    def fake_observe():
+        calls["count"] += 1
+        return ("Wi-Fi", state["intercepting"], state["pac_error"], state["journal_error"])
+
+    monkeypatch.setattr(subject, "_observe", fake_observe)
+    monkeypatch.setattr(addon.time, "monotonic", lambda: clock["now"])
+
+    # Unhealthy (`intercepting=False`) is never cached: two back-to-back calls observe twice.
+    assert asyncio.run(subject._meta())["intercepting"] is False
+    state["intercepting"] = True
+    assert asyncio.run(subject._meta())["intercepting"] is True
+    assert calls["count"] == 2
+
+    # Healthy observation IS cached within `_OBSERVE_TTL`.
+    clock["now"] += addon._OBSERVE_TTL / 2
+    assert asyncio.run(subject._meta())["intercepting"] is True
+    assert calls["count"] == 2
+
+    # `fresh=True` bypasses the healthy TTL cache immediately (e.g. `_final_look` catching a
+    # journal corruption written right after an earlier healthy poll) and clears the cache.
+    state["journal_error"] = "corrupt session.json"
+    fresh_meta = asyncio.run(subject._meta(fresh=True))
+    assert fresh_meta["journalError"] == "corrupt session.json"
+    assert calls["count"] == 3
+    # Subsequent non-fresh poll re-observes because the unhealthy reading was not cached.
+    state["journal_error"] = None
+    assert asyncio.run(subject._meta())["intercepting"] is True
+    assert calls["count"] == 4
+
+    # Once TTL expires, the next poll observes again; an error clears the cache immediately.
+    clock["now"] += addon._OBSERVE_TTL
+    state["intercepting"] = False
+    state["pac_error"] = "networksetup failed"
+    meta = asyncio.run(subject._meta())
+    assert meta["intercepting"] is False and meta["pacError"] == "networksetup failed"
+    assert calls["count"] == 5
+
+    # Recovery after an error is immediate (errors are not cached).
+    state["intercepting"] = True
+    state["pac_error"] = None
+    assert asyncio.run(subject._meta())["intercepting"] is True
+    assert calls["count"] == 6
+
+
 # MARK: - Per-simulator attribution and unattributed passthrough
 
 
