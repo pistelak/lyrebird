@@ -498,367 +498,6 @@ def test_the_reset_route_stays_behind_the_guard(profile):
     assert body["error"] == "bad_host"
 
 
-# MARK: - The rules snapshot
-#
-# One read that hands a client everything a rules window shows: the rules as stored, the engine's
-# own description of what each answers with, and the runtime state each has. The point of the
-# description travelling with the rule is that no client has to re-derive step inheritance, the
-# exhaustion default or the wire encoding of a body — a client that did would drift, silently, and
-# describe behaviour this engine no longer has.
-
-RULES_SCENARIO = {
-    "name": "default",
-    "overrides": [
-        {
-            "id": "ovr_orders",
-            "mode": "replace",
-            "match": {"method": "GET", "path": "/api/v1/orders"},
-            "status": 200,
-            "body": {"orders": []},
-        },
-        {
-            "id": "ovr_flags",
-            "mode": "patch",
-            "match": {"method": "GET", "path": "/api/v1/features"},
-            "patch": {"checkout_v2": True},
-        },
-        {
-            "id": "ovr_seq",
-            "mode": "replace",
-            "match": {"path": "/api/v1/items"},
-            "sequence": {"steps": [{"status": 201}, {"status": 202}]},
-        },
-    ],
-}
-
-
-def seed_rules(profile):
-    (profile / "scenarios").mkdir(parents=True, exist_ok=True)
-    (profile / "scenarios" / "default.json").write_text(json.dumps(RULES_SCENARIO), encoding="utf-8")
-
-
-def test_the_rules_route_stays_behind_the_guard(profile):
-    """A new route is a new way in, and this one reads a whole scenario — every rule, every saved
-    body. `_guard` is global; this pins that the route did not arrive outside it."""
-    seed_rules(profile)
-    status, _, body = call(profile, "GET", "/__mock__/rules", headers={"Host": "evil.example.com"})
-    assert status == 421 and body["error"] == "bad_host"
-    status, _, body = call(profile, "GET", "/__mock__/rules", headers={"Origin": "https://attacker.test"})
-    assert status == 403 and body["error"] == "cross_origin_denied"
-    status, _, body = call(profile, "GET", "/__mock__/rules", headers=_FOREIGN)
-    assert status == 409 and body["error"] == "profile_mismatch"
-
-
-def test_rules_lists_the_same_rules_in_the_same_order_as_the_overrides_listing(profile):
-    """The two reads describe one list. A window showing rules in another order, or missing one,
-    would send an operator looking for a rule by a position the proxy does not use."""
-    seed_rules(profile)
-    _, _, listed = call(profile, "GET", "/__mock__/overrides")
-    status, _, body = call(profile, "GET", "/__mock__/rules")
-    assert status == 200
-    assert body["scenario"] == "default"
-    assert [rule["id"] for rule in body["rules"]] == [override["id"] for override in listed]
-
-
-def test_a_rules_row_carries_the_rule_exactly_as_stored(profile):
-    """The row claims to hold the rule as written, so nothing added beside it may overwrite a field
-    of it — `sequenceState` is spelled that way because `sequence` already holds the steps, and a
-    row that dropped them would be a rules window unable to show what a sequence answers with."""
-    seed_rules(profile)
-    _, _, body = call(profile, "GET", "/__mock__/rules")
-    rows = {rule["id"]: rule for rule in body["rules"]}
-    assert rows["ovr_seq"]["sequence"] == RULES_SCENARIO["overrides"][2]["sequence"]
-    assert rows["ovr_orders"]["body"] == {"orders": []}
-    assert rows["ovr_flags"]["patch"] == {"checkout_v2": True}
-
-
-def test_a_rules_row_describes_what_the_rule_answers_with(profile):
-    """`rewrite` is the engine's description, not the client's reading of the schema. It is here so
-    that a rules window can show 'json, 14 bytes' or 'step 2 of 2' without reimplementing either."""
-    seed_rules(profile)
-    _, _, body = call(profile, "GET", "/__mock__/rules")
-    rows = {rule["id"]: rule for rule in body["rules"]}
-    assert rows["ovr_orders"]["rewrite"]["bodyKind"] == "json"
-    assert rows["ovr_flags"]["rewrite"]["patchKeys"] == 1
-    sequence = rows["ovr_seq"]["rewrite"]["sequence"]
-    assert [step["status"] for step in sequence["steps"]] == [201, 202]
-    # Each step as the wire would answer it, over the wire: a pane composes nothing, and `inherited`
-    # is what lets it say which of those values the step did not write itself.
-    assert sequence["steps"][0] == {
-        "status": 201,
-        "headers": {},
-        "body": None,
-        "bodyKind": "none",
-        "bodyBytes": None,
-        "inherited": ["body", "headers"],
-    }
-    assert sequence["advanceOn"] is None, "this sequence advances on its own answer"
-
-
-def test_a_rule_with_no_sequence_reports_no_sequence_state(profile):
-    """Null, not an empty cursor: a plain rule has no step to be on, and a zeroed one would read as
-    a sequence waiting at step 1."""
-    seed_rules(profile)
-    _, _, body = call(profile, "GET", "/__mock__/rules")
-    rows = {rule["id"]: rule for rule in body["rules"]}
-    assert rows["ovr_orders"]["sequenceState"] is None
-    assert rows["ovr_flags"]["sequenceState"] is None
-    assert rows["ovr_seq"]["sequenceState"]["nextStep"] == 1
-
-
-def test_rules_and_health_report_the_same_runtime_state(profile):
-    """One store, two reads, and they must agree — including the `runId`, which is what binds a
-    count to the reset that started it. Separate readings of the same counters that could disagree
-    would leave 'the window says 1, assert-answered says 0' with no way to tell which is right."""
-    seed_rules(profile)
-    (profile / "profile.json").write_text('{"hosts": []}', encoding="utf-8")
-    config.reload_profile()
-    subject = _store_with_device()
-    store.credit(subject.answer_slot("ovr_orders"))
-    app = control.make_app(subject, _meta)
-
-    async def main():
-        async with TestClient(TestServer(app)) as client:
-            headers = {"Host": config.CONTROL_HOST_HEADER}
-            health = await (await client.get("/__mock__/health", headers=headers)).json()
-            snapshot = await (await client.get("/__mock__/rules", headers=headers)).json()
-            return health, snapshot
-
-    health, snapshot = asyncio.run(main())
-    assert [rule["answer"] for rule in snapshot["rules"]] == health["answers"]
-    assert [rule["sequenceState"] for rule in snapshot["rules"] if rule["sequenceState"]] == health["sequences"]
-
-
-def test_a_rules_row_reports_a_request_the_rule_answered(profile):
-    """The count is the evidence that a mock was in play. It reaches the window from the same slot
-    `assert-answered` reads, so a rule shown as never used is a rule that never answered."""
-    seed_rules(profile)
-    status, _, body = call(
-        profile, "GET", "/__mock__/rules", prepare=lambda s: store.credit(s.answer_slot("ovr_orders"))
-    )
-    assert status == 200
-    rows = {rule["id"]: rule for rule in body["rules"]}
-    assert rows["ovr_orders"]["answer"]["count"] == 1
-    assert rows["ovr_orders"]["answer"]["runId"], "the run it was counted in, not merely a number"
-    assert rows["ovr_flags"]["answer"]["count"] == 0
-
-
-def test_rules_lists_what_loaded_and_names_what_did_not(profile):
-    """A rule dropped at load time leaves a window that looks complete: the rules that survived are
-    all there, and nothing on the screen says one is missing. `notWhole` is that sentence."""
-    (profile / "scenarios" / "default.json").write_text(
-        json.dumps(
-            {
-                "name": "default",
-                "overrides": [
-                    {"id": "ovr_orders", "match": {"path": "/api/v1/orders"}, "mode": "replace", "status": 500},
-                    {"id": "ovr_typo", "match": {"path": "/api/v1/items"}, "mode": "replace", "statsu": 500},
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
-
-    status, _, body = call(profile, "GET", "/__mock__/rules")
-
-    assert status == 200
-    assert [rule["id"] for rule in body["rules"]] == ["ovr_orders"], "what loaded is still served"
-    assert len(body["notWhole"]) == 1
-    assert "'statsu'" in body["notWhole"][0], "the problem itself, so the window can say which rule"
-
-
-def test_rules_blames_no_scenario_for_a_file_merely_named_after_one(profile):
-    """Why `notWhole` is read from the keyed map and never filtered out of the flat strings: this
-    file's name is rejected, and the line it leaves begins exactly like a problem with `default`,
-    whose own file is perfectly good."""
-    seed_rules(profile)
-    (profile / "scenarios" / "default.json: backup.json").write_text("{", encoding="utf-8")
-
-    status, _, body = call(profile, "GET", "/__mock__/rules")
-
-    assert status == 200
-    assert body["notWhole"] == [], "default loaded whole and must not be blamed"
-    assert len(body["rules"]) == 3
-
-
-def test_rules_reports_no_problems_when_the_scenario_loaded_whole(profile):
-    """The other half: empty is a real answer, and a window that greys itself out on any non-empty
-    `notWhole` needs it to mean exactly nothing went wrong."""
-    seed_rules(profile)
-    status, _, body = call(profile, "GET", "/__mock__/rules")
-    assert status == 200 and body["notWhole"] == []
-
-
-def test_a_fresh_snapshot_gives_a_sequenced_rule_one_run_id(profile):
-    """The first read of a store nobody has touched. `sequence_states` mints a rule's runtime slot
-    where `answer_states` only reads one, so reading answers first reported `answer.runId: null`
-    beside a live `sequenceState.runId` for the same rule — two run ids for one run, and a client
-    binding a count to a boundary cannot tell which of them it drew.
-
-    No health call and no credit first, deliberately: anything that touches the store beforehand
-    creates the slot and hides this."""
-    seed_rules(profile)
-    status, _, body = call(profile, "GET", "/__mock__/rules")
-
-    assert status == 200
-    sequenced = [rule for rule in body["rules"] if rule["sequenceState"]]
-    assert sequenced, "the scenario has a sequenced rule; without one this proves nothing"
-    for rule in sequenced:
-        assert rule["answer"]["runId"] == rule["sequenceState"]["runId"], rule["id"]
-
-
-# MARK: - Browsing a scenario that is not the active one
-#
-# A sidebar selection is a look, not a switch. The window shows what a scenario would do while the
-# proxy goes on answering from whichever one is active, so the snapshot has to say which of the two
-# it is describing — a browsed scenario presented as the running one is a person reading rules that
-# are not in force and concluding the proxy is broken.
-
-# The ids are `default`'s on purpose. A snapshot that filled a browsed row's runtime from the
-# active scenario's maps — the obvious way to write this handler — would look right against a
-# scenario whose ids are all its own, and be wrong for every profile where two scenarios describe
-# the same endpoints, which is what scenarios of one app usually are.
-BROWSED_SCENARIO = {
-    "name": "orders-outage",
-    "overrides": [
-        {
-            "id": "ovr_orders",
-            "mode": "replace",
-            "match": {"method": "GET", "path": "/api/v1/orders"},
-            "status": 500,
-        },
-        {
-            "id": "ovr_seq",
-            "mode": "replace",
-            "match": {"path": "/api/v1/items"},
-            "sequence": {"steps": [{"status": 500}, {"status": 500}, {"status": 200}]},
-        },
-    ],
-}
-
-
-def seed_browsable(profile):
-    seed_rules(profile)  # `default`, which stays active
-    (profile / "scenarios" / "orders-outage.json").write_text(json.dumps(BROWSED_SCENARIO), encoding="utf-8")
-
-
-def test_browsing_a_scenario_reports_its_rules_with_no_run(profile):
-    """The rules are real; the runtime is not. Cursors and answer counts belong to the scenario the
-    proxy is serving, and a browsed rule that borrowed them would report a run it has never had.
-
-    Both scenarios name their rules `ovr_orders` and `ovr_seq` — two scenarios for one app describe
-    the same endpoints — so a handler keying the active runtime by id would hand the browsed rows
-    the active scenario's count and cursor, and look correct anywhere the ids happened to differ."""
-    seed_browsable(profile)
-    (profile / "profile.json").write_text('{"hosts": []}', encoding="utf-8")
-    config.reload_profile()
-    subject = _store_with_device()
-    store.credit(subject.answer_slot("ovr_orders"))  # the *active* rule answered a request
-    subject.bump_selected(next(o for o in subject.active_overrides() if o["id"] == "ovr_seq"))
-    app = control.make_app(subject, _meta)
-
-    async def main():
-        async with TestClient(TestServer(app)) as client:
-            headers = {"Host": config.CONTROL_HOST_HEADER}
-            browsed = await (await client.get("/__mock__/rules?scenario=orders-outage", headers=headers)).json()
-            live = await (await client.get("/__mock__/rules", headers=headers)).json()
-            return browsed, live
-
-    browsed, live = asyncio.run(main())
-
-    assert browsed["scenario"] == "orders-outage" and browsed["active"] is False
-    assert [rule["id"] for rule in browsed["rules"]] == ["ovr_orders", "ovr_seq"]
-    for rule in browsed["rules"]:
-        assert rule["answer"] is None and rule["sequenceState"] is None, rule["id"]
-    browsed_rules = {rule["id"]: rule for rule in browsed["rules"]}
-    assert len(browsed_rules["ovr_seq"]["rewrite"]["sequence"]["steps"]) == 3, (
-        "the browsed scenario's own steps, not the active scenario's two"
-    )
-
-    live_rules = {rule["id"]: rule for rule in live["rules"]}
-    assert live["active"] is True
-    assert live_rules["ovr_orders"]["answer"]["count"] == 1, "the run is still reported where it exists"
-    assert live_rules["ovr_seq"]["sequenceState"]["nextStep"] == 2
-    # The failure this closes is the whole reason the parameter exists: a read that activated what
-    # it was asked about would repoint the running proxy at every scenario a pointer moved over.
-    assert live["scenario"] == "default", "browsing must not switch the proxy"
-    assert subject.active_name == "default", "browsing must not switch the proxy"
-
-
-def test_naming_the_active_scenario_returns_the_parameterless_snapshot(profile):
-    """One payload, two ways of asking for it. A window that names the scenario it is showing —
-    which is what it does once a sidebar exists — must not get a different answer from the same
-    read, including the run ids that bind a count to a boundary."""
-    seed_browsable(profile)
-    (profile / "profile.json").write_text('{"hosts": []}', encoding="utf-8")
-    config.reload_profile()
-    app = control.make_app(_store_with_device(), _meta)
-
-    async def main():
-        async with TestClient(TestServer(app)) as client:
-            headers = {"Host": config.CONTROL_HOST_HEADER}
-            named = await (await client.get("/__mock__/rules?scenario=default", headers=headers)).json()
-            plain = await (await client.get("/__mock__/rules", headers=headers)).json()
-            return named, plain
-
-    named, plain = asyncio.run(main())
-    assert named == plain
-    assert named["active"] is True
-
-
-def test_browsing_an_unknown_scenario_is_a_404_that_names_it(profile):
-    """Not an empty snapshot: a typo must not look like a scenario with no rules, which is a real
-    thing a profile can contain and reads exactly the same on screen."""
-    seed_browsable(profile)
-    status, _, body = call(profile, "GET", "/__mock__/rules?scenario=nope")
-    assert status == 404
-    assert body["error"] == "unknown_scenario" and body["name"] == "nope"
-    assert body["detail"] == "no scenario named 'nope' in this profile"
-
-
-def test_browsing_with_an_empty_scenario_name_is_a_bad_request(profile):
-    """`?scenario=` is a client that meant to name one and sent nothing. Reported as that, not as
-    an unknown scenario called "" — the second sends someone looking for a file they never wrote."""
-    seed_browsable(profile)
-    status, _, body = call(profile, "GET", "/__mock__/rules?scenario=")
-    assert status == 400 and body["error"] == "name_required"
-
-
-def test_browsing_is_still_scoped_to_the_running_profile(profile):
-    """The parameter is a new way into the same read, and the read is another profile's rules and
-    saved bodies. `_guard` is global; this pins that the parameter did not step around it."""
-    seed_browsable(profile)
-    status, _, body = call(profile, "GET", "/__mock__/rules?scenario=orders-outage", headers=_FOREIGN)
-    assert status == 409 and body["error"] == "profile_mismatch"
-
-
-def test_browsing_reports_a_scenario_that_did_not_load_whole(profile):
-    """Keyed by the scenario being browsed, not by the active one — otherwise a window would show
-    `default`'s problems beside another scenario's rules and blame the wrong file."""
-    seed_rules(profile)
-    (profile / "scenarios" / "orders-outage.json").write_text(
-        json.dumps(
-            {
-                "name": "orders-outage",
-                "overrides": [
-                    {"id": "ovr_kept", "match": {"path": "/api/v1/orders"}, "mode": "replace", "status": 500},
-                    {"id": "ovr_typo", "match": {"path": "/api/v1/items"}, "mode": "replace", "statsu": 500},
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
-
-    status, _, body = call(profile, "GET", "/__mock__/rules?scenario=orders-outage")
-
-    assert status == 200
-    assert [rule["id"] for rule in body["rules"]] == ["ovr_kept"]
-    assert len(body["notWhole"]) == 1 and "'statsu'" in body["notWhole"][0]
-
-    _, _, plain = call(profile, "GET", "/__mock__/rules")
-    assert plain["notWhole"] == [], "`default` loaded whole and must not wear another file's problem"
-
-
 # MARK: - Identity for the recent list
 
 
@@ -873,143 +512,6 @@ def test_recent_rows_carry_an_id(profile):
     status, _, body = call(profile, "GET", "/__mock__/recent", prepare=record)
     assert status == 200
     assert [entry["id"] for entry in body] == ["evt-2", "evt-1"]
-
-
-def test_browsing_a_name_that_differs_only_by_case_is_unknown(profile):
-    """Scenario names are exact everywhere else — they are filenames, and `set_active` matches them
-    exactly — so a read that quietly resolved `Orders-Outage` would be the one place in the tool
-    where two names mean one scenario, and the first place a case-sensitive filesystem disagrees."""
-    seed_browsable(profile)
-    status, _, body = call(profile, "GET", "/__mock__/rules?scenario=Orders-Outage")
-    assert status == 404 and body["name"] == "Orders-Outage"
-
-
-def test_browsing_a_scenario_whose_file_was_rejected_is_unknown(profile):
-    """A file that would not parse leaves a name that is *mentioned* — health reports the problem
-    against it — but no scenario. 404 is the honest answer: there are no rules to show. An empty
-    snapshot would present a broken file as a scenario with nothing in it."""
-    seed_rules(profile)
-    (profile / "scenarios" / "broken.json").write_text("{ not json", encoding="utf-8")
-
-    status, _, body = call(profile, "GET", "/__mock__/rules?scenario=broken")
-    assert status == 404 and body["error"] == "unknown_scenario"
-
-    _, _, health = call(profile, "GET", "/__mock__/health")
-    assert "broken" not in health["scenarios"], "it never became one"
-    assert list(health["scenariosNotWhole"]) == ["broken"], "but the name is still named"
-    assert health["loadProblems"] and "broken" in health["loadProblems"][0]
-
-
-def test_browsing_default_whose_file_was_rejected_reports_the_empty_fallback(profile):
-    """Default must always exist, so its rejected file leaves an empty active scenario whose
-    `notWhole` must still expose the parse failure instead of presenting it as a valid empty file."""
-    (profile / "scenarios").mkdir(parents=True, exist_ok=True)
-    (profile / "scenarios" / "default.json").write_text("{ not json", encoding="utf-8")
-
-    status, _, body = call(profile, "GET", "/__mock__/rules?scenario=default")
-    assert status == 200
-    assert body["rules"] == []
-    assert body["active"] is True
-    assert len(body["notWhole"]) == 1 and "default.json" in body["notWhole"][0]
-
-
-# MARK: - When a sequence's trigger is another rule
-
-STORY_OVERRIDES = [
-    {
-        "id": "ovr_place",
-        "mode": "replace",
-        "match": {"method": "post", "path": "/api/v1/orders"},
-        "status": 201,
-    },
-    {
-        "id": "ovr_orders",
-        "mode": "replace",
-        "match": {"method": "GET", "path": "/api/v1/orders"},
-        "sequence": {
-            # Spelled differently from the rule above on purpose: same requests, other letters.
-            "steps": [{"status": 200}, {"status": 200}],
-            "advanceOn": {"method": "POST", "path": "/api/v1/orders"},
-        },
-    },
-    {
-        "id": "ovr_items",
-        "mode": "replace",
-        "match": {"method": "GET", "path": "/api/v1/items"},
-        "sequence": {"steps": [{"status": 200}], "advanceOn": {"method": "PUT", "path": "/api/v1/nothing"}},
-    },
-    {
-        "id": "ovr_self",
-        "mode": "replace",
-        "match": {"method": "GET", "path": "/api/v1/features"},
-        "sequence": {"steps": [{"status": 200}]},
-    },
-    {
-        "id": "ovr_cancel",
-        "active": False,
-        "mode": "replace",
-        "match": {"method": "DELETE", "path": "/api/v1/orders"},
-        "status": 204,
-    },
-    {
-        "id": "ovr_cancelled",
-        "mode": "replace",
-        "match": {"method": "GET", "path": "/api/v1/cancelled"},
-        "sequence": {"steps": [{"status": 200}], "advanceOn": {"method": "DELETE", "path": "/api/v1/orders"}},
-    },
-]
-
-
-def seed_story(profile):
-    """The same rules under two names: one active, one only ever browsed."""
-    (profile / "scenarios").mkdir(parents=True, exist_ok=True)
-    for name in ("default", "story"):
-        (profile / "scenarios" / f"{name}.json").write_text(
-            json.dumps({"name": name, "overrides": STORY_OVERRIDES}), encoding="utf-8"
-        )
-
-
-def sequences_of(body):
-    return {rule["id"]: rule["rewrite"]["sequence"] for rule in body["rules"] if rule["rewrite"]["sequence"]}
-
-
-@pytest.mark.parametrize("path", ["/__mock__/rules", "/__mock__/rules?scenario=story"])
-def test_a_sequence_names_the_rule_its_trigger_is(profile, path):
-    """Both forms, because the window draws a browsed scenario exactly as it draws the active one —
-    and the answer cannot come from runtime state, which a browsed scenario does not have."""
-    seed_story(profile)
-    status, _, body = call(profile, "GET", path)
-    assert status == 200
-    assert sequences_of(body)["ovr_orders"]["advanceOnRule"] == "ovr_place", (
-        "the trigger and the rule are spelled differently and describe the same requests"
-    )
-
-
-def test_a_trigger_no_rule_answers_names_nothing(profile):
-    """Null, not a guess. The request that advances this sequence comes from somewhere outside the
-    scenario, and a window drawing some near-enough rule in its place would be inventing the story."""
-    seed_story(profile)
-    _, _, body = call(profile, "GET", "/__mock__/rules")
-    assert sequences_of(body)["ovr_items"]["advanceOnRule"] is None
-
-
-def test_a_self_advancing_sequence_names_no_trigger_rule(profile):
-    """`self` is not a request at all — the rule moves when it answers — so there is no rule to
-    draw between the steps."""
-    seed_story(profile)
-    _, _, body = call(profile, "GET", "/__mock__/rules")
-    sequence = sequences_of(body)["ovr_self"]
-    assert sequence["advanceOn"] is None and sequence["advanceOnRule"] is None
-
-
-def test_an_inactive_rule_is_still_the_rule_a_trigger_is(profile):
-    """The field describes the scenario as written, not what is switched on: that endpoint still
-    belongs to `ovr_cancel` on screen, and a story with a hole in it where a disabled rule sits
-    would send someone looking for a rule that is right there."""
-    seed_story(profile)
-    _, _, body = call(profile, "GET", "/__mock__/rules")
-    assert sequences_of(body)["ovr_cancelled"]["advanceOnRule"] == "ovr_cancel"
-    assert next(rule for rule in body["rules"] if rule["id"] == "ovr_cancel")["rewrite"]["active"] is False
 
 
 @pytest.mark.parametrize("foreign", [False, True])
@@ -1071,22 +573,6 @@ def test_activating_an_unsafe_qualified_name_is_a_400(profile, name):
 
     assert status == 400
     assert body["error"] == "invalid_name"
-
-
-@pytest.mark.parametrize("name", ["../x", "a/b/c"])
-def test_browsing_an_unsafe_qualified_name_is_a_400(profile, name):
-    status, _, body = call(profile, "GET", f"/__mock__/rules?scenario={urllib.parse.quote(name, safe='')}")
-
-    assert status == 400
-    assert body["error"] == "invalid_name"
-
-
-def test_browsing_a_grouped_scenario(profile):
-    _grouped(profile)
-    status, _, body = call(profile, "GET", "/__mock__/rules?scenario=checkout%2Forders-outage")
-
-    assert status == 200
-    assert body["scenario"] == "checkout/orders-outage"
 
 
 def test_health_keys_not_whole_by_the_qualified_name(profile):
@@ -1285,7 +771,8 @@ def test_delete_recent_refuses_unscoped_with_multiple_devices_and_scopes_cleanly
 
 def test_put_scenarios_inline_and_post_devices_inline_scenario(profile):
     """`PUT /__mock__/scenarios/inline` and `POST /__mock__/devices` with `inlineScenario` isolate
-    per device, reject bad payloads/bodyFile without mutating state, and work with `/__mock__/rules`."""
+    per device, reject bad payloads/bodyFile without mutating state, and surface cleanly in health
+    and scenarios."""
     (profile / "profile.json").write_text('{"hosts": []}', encoding="utf-8")
     (profile / "scenarios" / "a.json").write_text(
         json.dumps({"overrides": [{"id": "ovr_a", "mode": "replace", "status": 200}]}), encoding="utf-8"
@@ -1349,18 +836,8 @@ def test_put_scenarios_inline_and_post_devices_inline_scenario(profile):
                 ),
                 headers={**base_headers, "X-Lyrebird-Device": "SIM-A"},
             )
-            # Both parameterless and `?scenario=inline:...` `/__mock__/rules` work for that device.
-            rules_paramless = await client.get(
-                "/__mock__/rules", headers={"Host": config.CONTROL_HOST_HEADER, "X-Lyrebird-Device": "SIM-A"}
-            )
-            rules_named = await client.get(
-                "/__mock__/rules?scenario=inline:sim-a-mock",
-                headers={"Host": config.CONTROL_HOST_HEADER, "X-Lyrebird-Device": "SIM-A"},
-            )
-            # Asking another device for SIM-A's inline name is refused (not leaked across devices).
-            rules_other = await client.get(
-                "/__mock__/rules?scenario=inline:sim-a-mock",
-                headers={"Host": config.CONTROL_HOST_HEADER, "X-Lyrebird-Device": "SIM-B"},
+            overrides_a = await client.get(
+                "/__mock__/overrides", headers={"Host": config.CONTROL_HOST_HEADER, "X-Lyrebird-Device": "SIM-A"}
             )
             health_a = await client.get(
                 "/__mock__/health", headers={"Host": config.CONTROL_HOST_HEADER, "X-Lyrebird-Device": "SIM-A"}
@@ -1374,9 +851,7 @@ def test_put_scenarios_inline_and_post_devices_inline_scenario(profile):
                 (attached_inline.status, await attached_inline.json()),
                 (unscoped_inline.status, await unscoped_inline.json()),
                 (scoped_inline.status, await scoped_inline.json()),
-                (rules_paramless.status, await rules_paramless.json()),
-                (rules_named.status, await rules_named.json()),
-                rules_other.status,
+                (overrides_a.status, await overrides_a.json()),
                 (health_a.status, await health_a.json()),
                 (scenarios_a.status, await scenarios_a.json()),
             )
@@ -1387,9 +862,7 @@ def test_put_scenarios_inline_and_post_devices_inline_scenario(profile):
         attached_inline,
         unscoped_inline,
         scoped_inline,
-        rules_paramless,
-        rules_named,
-        rules_other,
+        overrides_a,
         health_a,
         scenarios_a,
     ) = asyncio.run(main())
@@ -1403,10 +876,7 @@ def test_put_scenarios_inline_and_post_devices_inline_scenario(profile):
     assert scoped_inline[0] == 200
     assert scoped_inline[1]["active"] == "inline:sim-a-mock"
     assert scoped_inline[1]["ruleIds"] == ["ovr_inline_a"]
-    assert rules_paramless[0] == 200 and rules_paramless[1]["active"] is True
-    assert [r["id"] for r in rules_paramless[1]["rules"]] == ["ovr_inline_a"]
-    assert rules_named[0] == 200 and rules_named[1]["active"] is True
-    assert rules_other == 400
+    assert overrides_a[0] == 200 and [r["id"] for r in overrides_a[1]] == ["ovr_inline_a"]
     assert health_a[0] == 200
     assert health_a[1]["activeScenario"] == "inline:sim-a-mock"
     assert health_a[1]["devices"]["SIM-A"]["inline"] is True
@@ -1475,7 +945,6 @@ def test_device_header_isolates_two_simulators_and_unscoped_writes_refuse(profil
             health_b = await client.get(
                 "/__mock__/health", headers={"Host": config.CONTROL_HOST_HEADER, "X-Lyrebird-Device": "SIM-B"}
             )
-            browsed = await client.get("/__mock__/rules?scenario=b", headers={"Host": config.CONTROL_HOST_HEADER})
             return (
                 (unscoped.status, await unscoped.json()),
                 empty_hdr.status,
@@ -1483,10 +952,9 @@ def test_device_header_isolates_two_simulators_and_unscoped_writes_refuse(profil
                 (scoped_reset.status, await scoped_reset.json()),
                 await health_unscoped.json(),
                 await health_b.json(),
-                (browsed.status, await browsed.json()),
             )
 
-    unscoped, empty_hdr, scoped_switch, scoped_reset, health_unscoped, health_b, browsed = asyncio.run(main())
+    unscoped, empty_hdr, scoped_switch, scoped_reset, health_unscoped, health_b = asyncio.run(main())
     assert unscoped[0] == 409 and unscoped[1]["error"] == "device_required"
     assert empty_hdr == 400
     assert scoped_switch == (200, {"active": "default", "simulator": "SIM-A"})
@@ -1496,7 +964,6 @@ def test_device_header_isolates_two_simulators_and_unscoped_writes_refuse(profil
     assert health_unscoped["devices"]["SIM-A"]["activeScenario"] == "default"
     assert health_unscoped["devices"]["SIM-B"]["activeScenario"] == "b"
     assert health_b["activeScenario"] == "b"
-    assert browsed[0] == 200 and browsed[1]["active"] is False and browsed[1]["scenario"] == "b"
 
 
 def test_post_devices_validates_udid_and_scenario_before_touching_session_journal(profile, monkeypatch, tmp_path):

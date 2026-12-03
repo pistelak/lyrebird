@@ -18,8 +18,6 @@ struct ControlTests {
             let failure = result.failure
             #expect(failure?.isEmpty == false, "a failure with output \(output.debugDescription) said nothing")
             #expect(failure?.contains("3") == true, "the exit status is the only detail there is")
-            // The displays are what dropped it before, so the message has to survive them too.
-            #expect(RuleFormatting.actionFailure(failure) != nil)
         }
         #expect(
             Control.Result(output: "could not find the launcher", status: 1).failure == "could not find the launcher")
@@ -38,6 +36,50 @@ struct ControlTests {
 
     @Test func anUnsetProfileMustNotBecomeAnEmptyProfileOption() {
         #expect(Control.arguments(["up"], profile: "") == ["up"])
+    }
+
+    @Test func upCommandPassesSimulatorFlagOnlyWhenProvided() {
+        #expect(Control.upCommand() == ["up"])
+        #expect(Control.upCommand(simulator: "") == ["up"])
+        #expect(Control.upCommand(simulator: "SIM-A") == ["up", "--simulator", "SIM-A"])
+    }
+
+    @Test func parseBootedSimulatorsKeepsOnlyBootedAvailableIOSDevicesWithStderrNoise() {
+        let output = """
+            CoreSimulatorService warning: stale cache ignored
+            {
+              "devices": {
+                "com.example.SimRuntime.iOS-26-0": [
+                  {"udid": "U-2", "name": "iPhone Beta", "state": "Booted", "isAvailable": true},
+                  {"udid": "U-3", "name": "iPhone Off", "state": "Shutdown", "isAvailable": true},
+                  {"udid": "U-4", "name": "iPhone Gone", "state": "Booted", "isAvailable": false},
+                  {"udid": "U-1", "name": "iPhone Alpha", "state": "Booted", "isAvailable": true}
+                ],
+                "com.example.SimRuntime.watchOS-26-0": [
+                  {"udid": "W-1", "name": "Apple Watch", "state": "Booted", "isAvailable": true}
+                ],
+                "com.example.SimRuntime.tvOS-26-0": [
+                  {"udid": "T-1", "name": "Apple TV", "state": "Booted", "isAvailable": true}
+                ],
+                "com.example.SimRuntime.xrOS-26-0": [
+                  {"udid": "X-1", "name": "Apple Vision Pro", "state": "Booted", "isAvailable": true}
+                ]
+              }
+            }
+            trailing warning line
+            """
+        let parsed = Control.parseBootedSimulators(from: Data(output.utf8))
+        #expect(
+            parsed == [
+                BootedSimulator(udid: "U-1", name: "iPhone Alpha"),
+                BootedSimulator(udid: "U-2", name: "iPhone Beta"),
+            ])
+    }
+
+    @Test func profileInfoReadsBothFingerprintAndProfilePathFromStatusJSON() {
+        let payload = #"{"proxyUp":false,"profileFingerprint":"abc123","profile":"/tmp/my-profile"}"#
+        let info = Control.profileInfo(fromStatusJSON: Data(payload.utf8))
+        #expect(info == Control.ProfileInfo(fingerprint: "abc123", directory: "/tmp/my-profile"))
     }
 
     @Test

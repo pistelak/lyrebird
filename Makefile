@@ -1,13 +1,12 @@
 .DEFAULT_GOAL := help
-# Serializes targets: Xcode build outputs share .build, and UI automation tests
-# driven by check-app require exclusive desktop focus.
+# Serializes targets: Xcode build outputs share .build.
 .NOTPARALLEL:
 
 PYTHON ?= python3
 ENGINE_PYTHON := .venv/bin/python
 SWIFT_FORMAT := .build/tools/bin/swift-format
 XCODEGEN := .build/tools/bin/xcodegen
-SWIFT_SOURCES := menubar/Lyrebird menubar/LyrebirdTests menubar/LyrebirdUITests acceptance/FixtureApp/FixtureApp
+SWIFT_SOURCES := menubar/Lyrebird menubar/LyrebirdTests acceptance/FixtureApp/FixtureApp
 # Discovered, not listed: a script added under either directory is checked without anyone remembering
 # to name it here. `bin/lyrebird` has no extension and is the one entry named by hand.
 SHELL_SCRIPTS := bin/lyrebird $(wildcard scripts/*.sh menubar/scripts/*.sh)
@@ -25,7 +24,7 @@ help:
 	@echo 'make format        Format Python and Swift sources'
 	@echo 'make install-app   Build the menu-bar app as Release into /Applications and launch it'
 	@echo 'make test-engine   Fast Python tests (TEST_ARGS="-k reset" to select tests)'
-	@echo 'make test-app      App unit and UI tests (TEST=LyrebirdTests/Suite/test to select; fails if none ran)'
+	@echo 'make test-app      App unit tests (TEST=LyrebirdTests/Suite/test to select; fails if none ran)'
 	@echo 'make acceptance    Real simulator/network checks; opt-in, see CONTRIBUTING.md'
 	@echo 'make lock          Regenerate hashed requirements after editing *.in'
 
@@ -87,10 +86,6 @@ lint-app:
 	$(SWIFT_FORMAT) lint --strict --recursive --configuration .swift-format $(SWIFT_SOURCES)
 	bash scripts/check-swift-format.sh
 
-# CI skips the one UI test that enters full screen: that is an animated Space transition, and a
-# runner's virtual framebuffer never completes it. The rest of the UI tests do pass there, so this
-# stays a named exclusion rather than dropping the target — a runner that can drive the app should
-# go on driving it.
 APP_TEST_SKIP ?=
 # TEST=<identifier> runs one test, class or target (`-only-testing:` syntax, e.g. TEST=LyrebirdTests).
 # The result bundle is read back afterwards: `-only-testing:` with a name that matches nothing exits 0

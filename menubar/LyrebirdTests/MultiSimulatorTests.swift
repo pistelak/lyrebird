@@ -216,15 +216,6 @@ private enum MultiSimFixture {
             }
             let data = (try? JSONSerialization.data(withJSONObject: filtered)) ?? Data("[]".utf8)
             return (Stub.response(request, 200), data)
-        case "/__mock__/rules":
-            let scenario =
-                URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?
-                .queryItems?.first(where: { $0.name == "scenario" })?.value
-                ?? (device == "SIM-B" ? "checkout" : "default")
-            let body = """
-                {"scenario":"\(scenario)","notWhole":[],"rules":[]}
-                """
-            return (Stub.response(request, 200), Data(body.utf8))
         case "/__mock__/scenarios/active":
             return (Stub.response(request, 200), Data(#"{"active":"checkout"}"#.utf8))
         default:
@@ -240,14 +231,14 @@ extension AppTests {
         // MARK: - Decoding and header scoping
 
         @Test
-        func nullActiveInScenarioListDecodesAndShowsRootScenarios() throws {
+        func nullActiveInScenarioListDecodesAndGroupsRootScenarios() throws {
             let decoded = try JSONDecoder().decode(
                 ScenarioList.self, from: Data(MultiSimFixture.scenariosJSON(active: nil).utf8))
 
             #expect(decoded.active == nil)
-            let shown = decoded.shownFolder()
-            #expect(shown.caption == nil)
-            #expect(shown.scenarios.map(\.name) == ["default", "checkout"])
+            let folders = decoded.folders()
+            #expect(folders.root.map(\.name) == ["default", "checkout"])
+            #expect(folders.groups.isEmpty)
         }
 
         @Test
@@ -278,7 +269,6 @@ extension AppTests {
             try await withAppTestEnvironment {
                 StubURLProtocol.install { request in MultiSimFixture.serve(request) }
                 let model = makeModel(expecting: MultiSimFixture.fingerprint)
-                model.windowOpened()
 
                 await model.refresh()
 
@@ -291,9 +281,9 @@ extension AppTests {
                 #expect(model.scenarios?.active == "default")
                 #expect(model.recent.first?.path == "/api/home")
 
-                let scopedPaths = Set(["/__mock__/scenarios", "/__mock__/recent", "/__mock__/rules"])
+                let scopedPaths = Set(["/__mock__/scenarios", "/__mock__/recent"])
                 let scopedRequests = StubURLProtocol.requests.filter { scopedPaths.contains($0.url?.path ?? "") }
-                #expect(scopedRequests.count == 3)
+                #expect(scopedRequests.count == 2)
                 #expect(scopedRequests.allSatisfy { $0.value(forHTTPHeaderField: MockClient.deviceHeader) == "SIM-A" })
             }
         }
@@ -344,20 +334,13 @@ extension AppTests {
                 await model.selectDevice("SIM-B")
                 #expect(model.selectedDeviceUDID == "SIM-B")
 
-                // Transient timeout must not lose SIM-B, clear browser selection, or turn Clear global.
-                let browser = RulesWindowController(model: model, restore: false)
-                browser.state.select(.recent)
-                browser.state.recentSelection = RecentEntry.Key(id: "2", time: "2026-01-01T12:00:01+00:00")
-                browser.render()
-
+                // Transient timeout must not lose SIM-B or turn Clear global.
                 StubURLProtocol.install { request in
                     if request.url?.path == "/__mock__/health" { throw URLError(.timedOut) }
                     return (Stub.response(request, 200), Data(#"{"ok":true}"#.utf8))
                 }
                 await model.refresh()
-                browser.render()
                 #expect(model.selectedDeviceUDID == "SIM-B")
-                #expect(browser.state.recentSelection?.id == "2")
 
                 await model.clearRecent()
                 let deleteRequest = try #require(
@@ -369,9 +352,7 @@ extension AppTests {
                 // Recovery keeps SIM-B selected rather than resetting to first sorted SIM-A.
                 StubURLProtocol.install { request in MultiSimFixture.serve(request) }
                 await model.refresh()
-                browser.render()
                 #expect(model.selectedDevice?.udid == "SIM-B")
-                #expect(browser.state.recentSelection?.id == "2")
             }
         }
 
@@ -413,51 +394,6 @@ extension AppTests {
                 let scenarioItems = menuController.menu.items.filter { $0.representedObject is String }
                 #expect(!scenarioItems.isEmpty)
                 #expect(scenarioItems.allSatisfy { !$0.isEnabled })
-
-                let browser = RulesWindowController(model: model, restore: false)
-                browser.state.select(.scenario("checkout"))
-                browser.render()
-                #expect(!browser.canActivateSelection)
-            }
-        }
-
-        @Test
-        func transitionThroughZeroDevicesResetsBrowsedScenarioToNewDevice() async throws {
-            try await withAppTestEnvironment {
-                StubURLProtocol.install { request in
-                    MultiSimFixture.serve(request, healthBody: MultiSimFixture.onlyAHealth)
-                }
-                let model = makeModel(expecting: MultiSimFixture.fingerprint)
-                let controller = RulesWindowController(model: model, restore: false)
-                model.windowOpened()
-                await model.refresh()
-                await model.browse("alpha-only")
-                controller.state.select(.scenario("alpha-only"))
-                controller.render()
-                #expect(controller.state.scenario == "alpha-only")
-
-                // SIM-A detaches -> devices: {}
-                StubURLProtocol.install { request in
-                    MultiSimFixture.serve(request, healthBody: MultiSimFixture.emptyDevicesHealth)
-                }
-                await model.refresh()
-                controller.render()
-                #expect(model.selectedDevice == nil)
-                #expect(model.browsedScenario == nil)
-
-                // SIM-B attaches -> browser and model switch to SIM-B's active scenario.
-                StubURLProtocol.install { request in
-                    MultiSimFixture.serve(request, healthBody: MultiSimFixture.onlyBHealth)
-                }
-                await model.refresh()
-                controller.render()
-                #expect(model.selectedDevice?.udid == "SIM-B")
-                #expect(model.browsedScenario == "checkout")
-                #expect(controller.state.scenario == "checkout")
-                let rulesRequest = try #require(
-                    StubURLProtocol.requests.last { $0.url?.path == "/__mock__/rules" })
-                #expect(rulesRequest.url?.query == "scenario=checkout")
-                #expect(rulesRequest.value(forHTTPHeaderField: MockClient.deviceHeader) == "SIM-B")
             }
         }
 
@@ -522,8 +458,7 @@ extension AppTests {
                 await model.toggle()
 
                 let settingsError = await model.commitSettings(
-                    controlURL: "http://127.0.0.1:9099", launcher: launcher.path,
-                    profile: "", dockOnlyWhileWindowOpen: false)
+                    controlURL: "http://127.0.0.1:9099", launcher: launcher.path, profile: "")
                 #expect(settingsError == nil)
 
                 #expect(
@@ -605,7 +540,7 @@ extension AppTests {
         }
 
         @Test
-        func duplicateSimulatorNamesAreDisambiguatedInMenuAndToolbar() async throws {
+        func duplicateSimulatorNamesAreDisambiguatedInMenu() async throws {
             try await withAppTestEnvironment {
                 StubURLProtocol.install { request in
                     MultiSimFixture.serve(request, healthBody: MultiSimFixture.duplicateNamesHealth)
@@ -622,47 +557,53 @@ extension AppTests {
                 let titles = menuController.menu.items.map(\.title)
                 #expect(titles.contains("iPhone 17 (11111111)  ·  default"))
                 #expect(titles.contains("iPhone 17 (22222222)  ·  checkout"))
-
-                let browser = RulesWindowController(model: model, restore: false)
-                browser.render()
-                let toolbar = try #require(browser.window?.toolbar)
-                let deviceItem = try #require(toolbar.items.first { $0.itemIdentifier.rawValue == "device" })
-                let picker = try #require(deviceItem.view as? NSPopUpButton)
-                #expect(picker.itemTitles == ["iPhone 17 (11111111)", "iPhone 17 (22222222)"])
             }
         }
 
         @Test
-        func browserToolbarShowsDevicePickerOnlyWithMultipleSimulators() async throws {
+        func menuOffersStartOnSubmenuWhenMultipleBootedSimulatorsAndAttachSubmenuWhenRunning() async throws {
             try await withAppTestEnvironment {
-                StubURLProtocol.install { request in MultiSimFixture.serve(request) }
-                let model = makeModel(expecting: MultiSimFixture.fingerprint)
+                let booted = [
+                    BootedSimulator(udid: "SIM-A", name: "iPhone Alpha"),
+                    BootedSimulator(udid: "SIM-B", name: "iPhone Beta"),
+                ]
+                let launcher = try spyLauncher(exiting: 0)
+                StubURLProtocol.install { _ in throw URLError(.cannotConnectToHost) }
+                let model = makeModel(expecting: MultiSimFixture.fingerprint, listBootedSimulators: { booted })
                 await model.refresh()
+                await model.refreshBootedSimulators()
 
-                let controller = RulesWindowController(model: model, restore: false)
-                controller.render()
-                let toolbar = try #require(controller.window?.toolbar)
-                let deviceItem = try #require(toolbar.items.first { $0.itemIdentifier.rawValue == "device" })
-                let picker = try #require(deviceItem.view as? NSPopUpButton)
-                let interception = try #require(toolbar.items.first { $0.itemIdentifier.rawValue == "interception" })
-                #expect(picker.itemTitles == ["iPhone Alpha", "iPhone Beta"])
-                #expect(picker.indexOfSelectedItem == 0)
-                #expect(interception.label == "Stop all interception")
+                let controller = StatusItemController(model: model)
+                let startOn = try #require(controller.menu.items.first { $0.title == "Start on" })
+                let startSub = try #require(startOn.submenu)
+                #expect(startSub.items.map(\.title) == ["iPhone Alpha", "iPhone Beta"])
 
-                // Switching devices updates the browser destination to the new simulator's active scenario.
-                await model.selectDevice("SIM-B")
-                controller.render()
-                #expect(picker.indexOfSelectedItem == 1)
-                #expect(controller.state.scenario == "checkout")
+                // Opening a cold menu triggers asynchronous booted-simulator discovery via menuWillOpen.
+                let coldModel = makeModel(expecting: MultiSimFixture.fingerprint, listBootedSimulators: { booted })
+                await coldModel.refresh()
+                #expect(coldModel.bootedSimulators.isEmpty)
+                let coldController = StatusItemController(model: coldModel)
+                let coldDelegate = try #require(coldController.menu.delegate)
+                coldDelegate.menuWillOpen?(coldController.menu)
+                for _ in 0..<100 where coldModel.bootedSimulators.isEmpty {
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                #expect(coldModel.bootedSimulators == booted)
+                coldDelegate.menuWillOpen?(coldController.menu)
+                #expect(coldController.menu.items.contains { $0.title == "Start on" })
 
-                // Dropping to one simulator removes the picker and restores the standard Stop label.
+                await model.startOnSimulator("SIM-B")
+                #expect(recordedCalls(launcher.calls) == "up --simulator SIM-B port=8088\n")
+
+                // When SIM-A is attached and SIM-B is also booted, "Attach Simulator" offers SIM-B.
                 StubURLProtocol.install { request in
-                    MultiSimFixture.serve(request, healthBody: MultiSimFixture.onlyBHealth)
+                    MultiSimFixture.serve(request, healthBody: MultiSimFixture.onlyAHealth)
                 }
                 await model.refresh()
-                controller.render()
-                #expect(!toolbar.items.contains { $0.itemIdentifier.rawValue == "device" })
-                #expect(interception.label == "Stop interception")
+                controller.update(.init(model: model))
+                let attach = try #require(controller.menu.items.first { $0.title == "Attach Simulator" })
+                let attachSub = try #require(attach.submenu)
+                #expect(attachSub.items.map(\.title) == ["iPhone Beta"])
             }
         }
 
@@ -691,19 +632,6 @@ extension AppTests {
                 let connectEntry = try #require(model.recent.first { $0.id == "u1" })
                 #expect(connectEntry.unattributed == "not_attached_simulator")
                 #expect(connectEntry.displayPath == "api.example.com")
-
-                let cell = RecentRequestCell(connectEntry)
-                #expect(fields(cell).contains { $0.stringValue == "Unattributed" })
-                #expect(fields(cell).contains { $0.stringValue == "api.example.com" })
-
-                let state = BrowserState()
-                state.select(.recent)
-                state.recentSelection = connectEntry.selectionKey
-                let detail = RuleDetailController()
-                detail.update(BrowserContent(model: model), state: state)
-                #expect(
-                    detail.textView.string.contains(
-                        "Unattributed client (not_attached_simulator) — passed through unmodified."))
 
                 let menuController = StatusItemController(model: model)
                 let delegate = try #require(menuController.menu.delegate)

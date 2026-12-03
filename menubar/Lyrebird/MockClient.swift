@@ -30,26 +30,14 @@ struct MockClient: Sendable {
         case unreadable(String)
     }
 
-    /// What a rules read found. `.unsupported` is an engine with no such route, which needs
-    /// updating; `.unavailable` is a read that failed, carrying what said so. An empty snapshot is a
-    /// scenario with no rules, so no failure may arrive spelled that way — see
-    /// `RulesReadTests`.
-    enum RulesRead: Sendable, Equatable {
-        case ok(RulesSnapshot)
-        case unsupported
-        case unavailable(String)
-    }
-
-    /// What a recent-traffic read found, on the same rule: an empty list is a proxy that has seen no
-    /// traffic — see `RulesReadTests`.
+    /// What a recent-traffic read found: an empty list is a proxy that has seen no traffic.
     enum RecentRead: Sendable, Equatable {
         case ok([RecentEntry])
         case unavailable(String)
     }
 
-    /// What a scenario-list read found, on the same rule. A list this app could not decode used to
-    /// collapse to nil, and the menu's SCENARIOS section then said "proxy not running" beside a
-    /// proxy that was intercepting — see `RulesReadTests`.
+    /// What a scenario-list read found. A list this app could not decode must not collapse to nil
+    /// and render as "proxy not running" beside a running proxy.
     enum ScenariosRead: Sendable, Equatable {
         case ok(ScenarioList)
         case unavailable(String)
@@ -168,9 +156,7 @@ struct MockClient: Sendable {
         }
     }
 
-    /// Names the field a decode tripped on, because Foundation's own sentence does not: "The data
-    /// couldn't be read because it is missing" sent the user looking at the network when the answer
-    /// was a proxy older than the app — see `RulesReadTests`.
+    /// Names the field a decode tripped on, because Foundation's default message hides which key failed.
     static func describe(decoding error: Error) -> String {
         func path(_ context: DecodingError.Context, plus key: CodingKey? = nil) -> String {
             let keys = (context.codingPath + [key].compactMap { $0 }).map {
@@ -204,36 +190,6 @@ struct MockClient: Sendable {
             return .unavailable(Self.message(status: status, body: body))
         case .failure(.undecodable(let reason)):
             return .unavailable("the control API's recent traffic could not be read: \(reason)")
-        }
-    }
-
-    /// One scenario's rules: the active one, or the one `scenario` names — browsing, which never
-    /// switches the proxy.
-    func rules(scenario: String? = nil) async -> RulesRead {
-        // Through `URLComponents` rather than by concatenation: a scenario name is a path component
-        // in the engine, not a query-safe token, and a `+` or a `&` in one pasted straight into the
-        // URL would ask after a scenario nobody named.
-        var components = URLComponents(string: "/__mock__/rules")
-        if let scenario { components?.queryItems = [URLQueryItem(name: "scenario", value: scenario)] }
-        guard let path = components?.string else {
-            return .unavailable("could not build a control-API URL from '\(base)'")
-        }
-        switch await read(path, as: RulesSnapshot.self) {
-        case .success(let snapshot):
-            return .ok(snapshot)
-        case .failure(.transport(let reason)):
-            return .unavailable(reason)
-        case .failure(.http(404, let body)):
-            // Two 404s share this route: the engine's `unknown_scenario`, and an engine too old to
-            // have the route at all. Reporting the first as the second sends the reader to update
-            // software over a scenario somebody deleted — see
-            // `RulesReadTests`.
-            let slug = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
-            return slug?["error"] == nil ? .unsupported : .unavailable(Self.message(status: 404, body: body))
-        case .failure(.http(let status, let body)):
-            return .unavailable(Self.message(status: status, body: body))
-        case .failure(.undecodable(let reason)):
-            return .unavailable("the control API's rules snapshot could not be read: \(reason)")
         }
     }
 

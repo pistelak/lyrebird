@@ -1,12 +1,12 @@
+import AppKit
 import Foundation
 import Testing
 
 @testable import Lyrebird
 
-/// Scenarios may live one folder down, and the folder is part of the name. Two places read that
-/// differently on purpose: the window shows the whole tree, the menu shows only the folder the
-/// active scenario is in. These pin the splitting itself, the cases where "the active scenario's
-/// folder" has no obvious answer, and the reload the window offers for a profile edited outside it.
+/// Scenarios may live one folder down, and the folder is part of the name. The menu bar lists root
+/// scenarios directly, exposes each folder as a submenu so every scenario is reachable without a
+/// separate window, offers "Open Scenarios Folder…", and reloads scenarios from disk.
 extension AppTests {
     @MainActor
     struct ScenarioFoldersTests {
@@ -14,7 +14,7 @@ extension AppTests {
             ScenarioSummary(name: name, overrideCount: overrides, verified: verified, notes: nil)
         }
 
-        private func list(active: String, _ names: [String]) -> ScenarioList {
+        private func list(active: String?, _ names: [String]) -> ScenarioList {
             ScenarioList(active: active, scenarios: names.map { summary($0) })
         }
 
@@ -36,9 +36,6 @@ extension AppTests {
 
         @Test
         func aPayloadWithoutAGroupFieldStillFolders() throws {
-            // The engine sends `group`, but the app derives it: decoding it would add a second
-            // source for something the name already says, and an engine older than the field would
-            // then flatten the whole tree into one nameless folder.
             let payload =
                 #"{"active":"checkout/x","scenarios":[{"name":"checkout/x","overrideCount":1,"verified":false}]}"#
             let decoded = try JSONDecoder().decode(ScenarioList.self, from: Data(payload.utf8))
@@ -57,59 +54,147 @@ extension AppTests {
             #expect(folders.groups.last?.scenarios.map(\.name) == ["checkout/a", "checkout/c"])
         }
 
-        // MARK: - What the menu shows
+        // MARK: - Menu folder submenus and inline active caption
 
         @Test
-        func theMenuShowsTheActiveScenariosFolderAndNamesIt() {
-            let subject = list(active: "checkout/a", ["default", "checkout/a", "checkout/c", "archive/b"])
+        func menuListsRootScenariosAndFolderSubmenusWithActiveState() throws {
+            let scenarios = list(active: "checkout/a", ["default", "checkout/a", "checkout/c", "archive/b"])
+            let controller = StatusItemController(
+                content: .init(
+                    status: .intercepting, statusLine: "Intercepting", stopsRatherThanStarts: true, busy: false,
+                    simBundleId: nil, lastError: nil, scenarios: scenarios, scenariosPlaceholder: "",
+                    recent: [], recentPlaceholder: "no traffic yet", canReloadScenarios: true))
 
-            let shown = subject.shownFolder()
+            let titles = controller.menu.items.map(\.title)
+            #expect(titles.contains("Open Scenarios Folder…"))
+            #expect(titles.contains("Reload Scenarios from Disk"))
+            #expect(titles.contains("default  (0)"))
 
-            #expect(shown.scenarios.map(\.name) == ["checkout/a", "checkout/c"])
-            #expect(shown.caption == "checkout/", "a menu showing part of a profile must say which part")
+            let checkoutItem = try #require(controller.menu.items.first { $0.title == "checkout/" })
+            #expect(checkoutItem.state == .mixed)
+            let checkoutSub = try #require(checkoutItem.submenu)
+            #expect(checkoutSub.items.map(\.title) == ["a  (0)", "c  (0)"])
+            #expect(checkoutSub.items[0].state == .on)
+            #expect(checkoutSub.items[1].state == .off)
+
+            let archiveItem = try #require(controller.menu.items.first { $0.title == "archive/" })
+            #expect(archiveItem.state == .off)
         }
 
         @Test
-        func theMenuShowsTheRootWithNoCaptionWhenTheActiveScenarioIsThere() {
-            let subject = list(active: "default", ["default", "scratch", "checkout/a"])
+        func menuDisplaysInlineActiveScenarioCaptionAlongsideProfileScenarios() {
+            let scenarios = list(active: "inline:quick-test", ["default", "orders-outage"])
+            let controller = StatusItemController(
+                content: .init(
+                    status: .intercepting, statusLine: "Intercepting", stopsRatherThanStarts: true, busy: false,
+                    simBundleId: nil, lastError: nil, scenarios: scenarios, scenariosPlaceholder: "",
+                    recent: [], recentPlaceholder: "no traffic yet"))
 
-            let shown = subject.shownFolder()
+            #expect(controller.menu.items.contains { $0.title == "Active: inline:quick-test" })
+        }
 
-            #expect(shown.scenarios.map(\.name) == ["default", "scratch"])
-            #expect(shown.caption == nil)
+        // MARK: - Open Scenarios Folder
+
+        @Test
+        func openScenariosFolderOpensScenariosDirFallsBackToProfileAndReportsMissing() async throws {
+            try await withAppTestEnvironment {
+                let temp = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("lyrebird-folder-test-\(UUID().uuidString)", isDirectory: true)
+                let scenariosDir = temp.appendingPathComponent("scenarios", isDirectory: true)
+                try FileManager.default.createDirectory(at: scenariosDir, withIntermediateDirectories: true)
+                defer { try? FileManager.default.removeItem(at: temp) }
+
+                let model = makeModel(expecting: "a1b2c3", resolvedProfilePath: temp.path)
+                var opened: [URL] = []
+                model.openScenariosFolder(opener: { url in
+                    opened.append(url)
+                    return true
+                })
+                #expect(opened == [scenariosDir])
+                #expect(model.lastError == nil)
+
+                // Removing `scenarios/` falls back to opening the profile directory itself.
+                try FileManager.default.removeItem(at: scenariosDir)
+                model.openScenariosFolder(opener: { url in
+                    opened.append(url)
+                    return true
+                })
+                #expect(opened.last == temp)
+                #expect(model.lastError == nil)
+
+                // Missing profile reports a clear error rather than failing silently.
+                try FileManager.default.removeItem(at: temp)
+                model.openScenariosFolder(opener: { _ in
+                    Issue.record("must not call opener when neither scenarios/ nor profile exists")
+                    return true
+                })
+                #expect(model.lastError?.contains("Scenarios folder not found") == true)
+            }
         }
 
         @Test
-        func aFolderHoldingOnlyTheActiveScenarioStillListsIt() {
-            let subject = list(active: "checkout/only", ["default", "checkout/only"])
+        func openScenariosFolderHandlesWhitespaceSymlinkNonDirectoryAndOpenerFailure() async throws {
+            try await withAppTestEnvironment {
+                let temp = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("lyrebird-folder-edge-\(UUID().uuidString)", isDirectory: true)
+                let realScenarios = temp.appendingPathComponent("real-scenarios", isDirectory: true)
+                let linkedProfile = temp.appendingPathComponent("linked-profile", isDirectory: true)
+                try FileManager.default.createDirectory(at: realScenarios, withIntermediateDirectories: true)
+                try FileManager.default.createDirectory(at: linkedProfile, withIntermediateDirectories: true)
+                let symlink = linkedProfile.appendingPathComponent("scenarios")
+                try FileManager.default.createSymbolicLink(at: symlink, withDestinationURL: realScenarios)
+                defer { try? FileManager.default.removeItem(at: temp) }
 
-            let shown = subject.shownFolder()
+                // Trailing whitespace and symlinked `scenarios/` still resolve and open cleanly.
+                let model = makeModel(expecting: "a1b2c3", resolvedProfilePath: "  \(linkedProfile.path)  \n")
+                var opened: URL?
+                model.openScenariosFolder(opener: { url in
+                    opened = url
+                    return true
+                })
+                #expect(opened?.path == symlink.path)
+                #expect(model.lastError == nil)
 
-            #expect(shown.scenarios.map(\.name) == ["checkout/only"])
+                // Opener failure sets a clear error rather than swallowing it.
+                model.openScenariosFolder(opener: { _ in false })
+                #expect(model.lastError?.contains("Could not open scenarios folder") == true)
+
+                // A regular file where `scenarios/` belongs falls back to the profile directory.
+                try FileManager.default.removeItem(at: symlink)
+                try Data("not a dir".utf8).write(to: symlink)
+                var fallback: URL?
+                model.openScenariosFolder(opener: { url in
+                    fallback = url
+                    return true
+                })
+                #expect(fallback?.path == linkedProfile.path)
+            }
         }
 
         @Test
-        func anActiveNameAbsentFromTheListFallsBackToTheRootWithoutClaimingAFolder() {
-            // The scenario was deleted between two polls. Caption and rows come from one call for
-            // exactly this case: derived apart, the caption could read `checkout/` above rows taken
-            // from the root — a menu saying it shows one thing while showing another.
-            let subject = list(active: "checkout/gone", ["default", "scratch", "archive/b"])
+        func malformedRecentAndScenarioPayloadsReportUnavailableWithFieldDetail() async throws {
+            try await withAppTestEnvironment {
+                StubURLProtocol.install { request in
+                    if request.url?.path == "/__mock__/scenarios" {
+                        return (
+                            Stub.response(request, 200), Data(#"{"active":"default","scenarios":[{"name":"x"}]}"#.utf8)
+                        )
+                    }
+                    return (Stub.response(request, 200), Data(#"[{"method":"GET"}]"#.utf8))
+                }
+                let client = Stub.makeClient(profile: "a1b2c3")
+                guard case .unavailable(let scenReason) = await client.scenarios() else {
+                    Issue.record("malformed scenarios payload decoded as ok")
+                    return
+                }
+                #expect(scenReason.contains("overrideCount"))
 
-            let shown = subject.shownFolder()
-
-            #expect(shown.scenarios.map(\.name) == ["default", "scratch"])
-            #expect(shown.caption?.contains("not in this profile") == true, "\(shown.caption ?? "nil")")
-            #expect(shown.caption?.contains("checkout/gone") == true)
-        }
-
-        @Test
-        func aMissingActiveScenarioWithAnEmptyRootReportsRatherThanRenderingNothing() {
-            let subject = list(active: "checkout/gone", ["archive/b"])
-
-            let shown = subject.shownFolder()
-
-            #expect(shown.scenarios.isEmpty)
-            #expect(shown.caption != nil, "an empty list with no caption reads as a profile with no scenarios")
+                guard case .unavailable(let recentReason) = await client.recent() else {
+                    Issue.record("malformed recent payload decoded as ok")
+                    return
+                }
+                #expect(recentReason.contains("path"))
+            }
         }
 
         // MARK: - Reload
@@ -147,15 +232,11 @@ extension AppTests {
                 await model.reloadScenarios()
 
                 let lastError = model.lastError ?? ""
-                // The engine's sentence, not the slug: a refused reload names the file to fix, and
-                // "reload failed" on its own sends the reader nowhere.
                 #expect(lastError.contains("broken.json"), "\(lastError)")
                 #expect(model.busy == false, "a refusal must not leave every other action disabled")
-                // Asserting on `lastError` alone would pass with the refresh missing, leaving the
-                // window showing the list that produced the refusal.
                 #expect(
                     StubURLProtocol.requests.contains { $0.httpMethod == "GET" },
-                    "the reload is followed by a refresh, so the window corrects itself in the same tick")
+                    "the reload is followed by a refresh")
             }
         }
 
@@ -163,8 +244,6 @@ extension AppTests {
         func aReloadThisAppCannotScopeToAProfileSendsNothing() async throws {
             try await withAppTestEnvironment {
                 StubURLProtocol.install { request in Stub.read(request) }
-                // No expected fingerprint: the app cannot say which profile a proxy on this port is
-                // running, and a reload sent anyway would re-read somebody else's.
                 let model = makeModel(expecting: nil)
 
                 await model.reloadScenarios()

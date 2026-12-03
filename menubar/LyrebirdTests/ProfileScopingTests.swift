@@ -613,7 +613,7 @@ extension AppTests {
         private func recorded(_ calls: URL) -> String { recordedCalls(calls) }
 
         private func commit(_ model: AppModel, to url: String, launcher: String) async -> String? {
-            await model.commitSettings(controlURL: url, launcher: launcher, profile: "", dockOnlyWhileWindowOpen: false)
+            await model.commitSettings(controlURL: url, launcher: launcher, profile: "")
         }
 
         @Test
@@ -636,20 +636,17 @@ extension AppTests {
             try await withAppTestEnvironment {
                 let launcher = try spyLauncher(exiting: 1)
                 Config.defaults.set("/before/profile", forKey: Config.profilePathKey)
-                Config.defaults.set(false, forKey: Config.dockOnlyWhileWindowOpenKey)
                 let model = makeModel(expecting: Fixture.ours)
 
                 // Every setting differs from what is stored, so a partial write would show.
                 let refusal = await model.commitSettings(
-                    controlURL: Self.newURL, launcher: "/after/launcher", profile: "/after/profile",
-                    dockOnlyWhileWindowOpen: true)
+                    controlURL: Self.newURL, launcher: "/after/launcher", profile: "/after/profile")
 
                 #expect(refusal?.contains("could not be stopped") == true)
                 #expect(recorded(launcher.calls).contains("down"), "the refusal came from a `down` that ran")
                 #expect(Config.defaults.string(forKey: Config.controlURLKey) != Self.newURL)
                 #expect(Config.defaults.string(forKey: Config.lyrebirdPathKey) == launcher.path)
                 #expect(Config.defaults.string(forKey: Config.profilePathKey) == "/before/profile")
-                #expect(Config.defaults.bool(forKey: Config.dockOnlyWhileWindowOpenKey) == false)
             }
         }
 
@@ -680,6 +677,49 @@ extension AppTests {
                 #expect(refusal?.contains("another save") == true)
                 #expect(recorded(launcher.calls) == "")
                 #expect(Config.defaults.string(forKey: Config.controlURLKey) != Self.newURL)
+            }
+        }
+
+        @Test
+        func mainMenuProvidesStandardEditingCloseAndQuitShortcuts() throws {
+            let delegate = AppDelegate()
+            let main = delegate.makeMainMenu()
+            let edit = try #require(main.items.first { $0.title == "Edit" }?.submenu)
+            let editKeys = Set(edit.items.map(\.keyEquivalent))
+            #expect(editKeys.isSuperset(of: ["z", "Z", "x", "c", "v", "a"]))
+            let file = try #require(main.items.first { $0.title == "File" }?.submenu)
+            #expect(file.items.contains { $0.keyEquivalent == "w" })
+            let app = try #require(main.items.first { $0.title == "Lyrebird" }?.submenu)
+            #expect(app.items.contains { $0.keyEquivalent == "q" })
+        }
+
+        @Test
+        func settingsRejectsRelativeProfileTrimsWhitespaceAndPreservesUnsavedEditsWhenReopened() async throws {
+            try await withAppTestEnvironment {
+                let launcher = try spyLauncher(exiting: 0)
+                let model = makeModel(expecting: Fixture.ours, discover: { Fixture.ours })
+                let settings = SettingsWindowController(model: model)
+                settings.showWindow(nil)
+                defer { settings.close() }
+
+                // Reopening while visible must not overwrite unsaved text edits.
+                settings.profile.stringValue = "relative/profile"
+                settings.showWindow(nil)
+                #expect(settings.profile.stringValue == "relative/profile")
+
+                // Saving a relative profile path refuses without writing preferences.
+                settings.save()
+                #expect(Config.profilePath.isEmpty)
+
+                // Saving with surrounding whitespace trims both profile and launcher before persisting.
+                settings.launcher.stringValue = "  \(launcher.path)  "
+                settings.profile.stringValue = "  /tmp/trimmed-profile  "
+                settings.save()
+                for _ in 0..<100 where Config.profilePath.isEmpty {
+                    try await Task.sleep(for: .milliseconds(10))
+                }
+                #expect(Config.profilePath == "/tmp/trimmed-profile")
+                #expect(Config.lyrebirdPath == launcher.path)
             }
         }
     }

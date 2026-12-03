@@ -5,7 +5,7 @@ import Foundation
 /// A launcher that records what it was asked to run, and the control port it was handed, prints
 /// `payload` after `delay` seconds, then exits as told. Installed as `Config.lyrebirdPath`, so a test
 /// drives the real `Control` call — the process, the argv, the environment — and reads back what
-/// actually reached the child. The payload is for the reads the app decodes, `scenario show`.
+/// actually reached the child.
 ///
 /// Each line of `calls` is `<argv joined by spaces> port=<LYREBIRD_CONTROL_PORT>`.
 @MainActor

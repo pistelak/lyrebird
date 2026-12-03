@@ -48,31 +48,19 @@ make test-engine TEST_ARGS="-k reset"
 make check-app
 ```
 
-The UI tests under `menubar/LyrebirdUITests` drive the real app through XCUIAutomation and do run
-on CI — with one exception. `testDarkAppearanceAndFullscreenKeepContentVisible` enters full screen,
-which is an animated Space transition that a runner's virtual framebuffer never completes, so CI
-passes `APP_TEST_SKIP=-skip-testing:LyrebirdUITests/BrowserUITests/testDarkAppearanceAndFullscreenKeepContentVisible`.
-A local `make check` runs it, and every UI test needs the screen left alone while it does —
-clicking around during a run fails them for reasons that have nothing to do with the code.
-
-Skip the case, not the target: the other UI tests exercise the real app on a runner, and dropping
-them to avoid one environment-bound assertion would cost coverage that works.
-
 `make help` lists the main targets. Checks do not install dependencies or change network
 settings. Tests bind local sockets, so an agent sandbox must allow that. Build output stays in
 ignored `.build` directories. `make acceptance` is separate and never part of `make check`.
 
 ## Swift tests
 
-The app and both test targets build in Swift 6 language mode (`SWIFT_VERSION` in
-`menubar/project.yml`), so an isolation mistake is a compile error rather than a crash on a
-background queue. A `nonisolated(unsafe)` static carries a comment naming the lock or the actor
-that actually guards it.
+The app and test target build in Swift 6 language mode (`SWIFT_VERSION` in `menubar/project.yml`),
+so an isolation mistake is a compile error rather than a crash on a background queue. A
+`nonisolated(unsafe)` static carries a comment naming the lock or the actor that actually guards it.
 
-Use Swift Testing (`import Testing`, `@Test`, `#expect`, and `#require`) for unit tests.
-Keep XCTest only where there is no replacement, such as XCUIAutomation. Pure suites can run
-in parallel. Tests that share app preferences, URL protocol stubs, or Dock state belong under
-the serialized `AppTests` suite and use `withAppTestEnvironment` for setup and cleanup.
+Use Swift Testing (`import Testing`, `@Test`, `#expect`, and `#require`) for unit tests. Pure suites
+can run in parallel. Tests that share app preferences or URL protocol stubs belong under the
+serialized `AppTests` suite and use `withAppTestEnvironment` for setup and cleanup.
 
 ## Formatting and editor setup
 

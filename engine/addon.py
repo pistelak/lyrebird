@@ -327,8 +327,7 @@ class Lyrebird:
         body_text = flow.request.get_text(strict=False) or ""
         override = self.store.find_override(flow.request.method, pathname, query, body_text, device=udid)
 
-        # Capped by `rules.effective_delay_ms`, which is also what `describe_rewrite` reports — so a
-        # rule cannot be described as waiting two minutes and then answer after one.
+        # Capped by `rules.effective_delay_ms` so a typo cannot wedge a flow indefinitely.
         delay_ms = rules.effective_delay_ms(override) if override else None
         if delay_ms:
             flow.metadata["mock_delay_ms"] = delay_ms  # await sleeps only this flow; other flows keep serving
@@ -384,9 +383,7 @@ class Lyrebird:
             return
 
         if resolved.get("mode") == "replace":
-            # Status, headers and body come from `rules.wire_response`, which is also what
-            # `describe_rewrite` reports — so what a client is shown and what the app receives
-            # cannot drift. Only the encoding is done here.
+            # Status, headers and body come from `rules.wire_response`; only the encoding is done here.
             wire = rules.wire_response(resolved)
             status, body = wire["status"], wire["body"]
             if resolved.get("bodyFile") and status not in rules.BODYLESS_STATUSES:
